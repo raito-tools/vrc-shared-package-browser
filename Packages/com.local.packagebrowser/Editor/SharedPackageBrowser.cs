@@ -18,7 +18,7 @@ public class SharedPackageBrowser : EditorWindow
     private const string CatalogFileName = "_catalog.json";
     private const string ImportDestRoot = "Assets/_SharedImported";
 
-    private static readonly string[] DefaultCategoryFolders =
+    public static readonly string[] DefaultCategoryFolders =
     {
         "アバター", "服", "メイク", "髪", "ギミック", "ツール"
     };
@@ -78,6 +78,12 @@ public class SharedPackageBrowser : EditorWindow
     private Vector2 leftScrollPos;
     private Vector2 rightScrollPos;
 
+    // インライン編集（その場入力）用ステート
+    private string inlineEditMode = ""; // "rename_asset", "rename_folder", "create_subfolder"
+    private string inlineEditTarget = "";
+    private string inlineEditText = "";
+    private bool inlineEditNeedsFocus = false;
+
     private CatalogData catalog = new CatalogData();
     private List<string> allFolders = new List<string>();
     private HashSet<string> foldersWithChildren = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -130,6 +136,7 @@ public class SharedPackageBrowser : EditorWindow
     private void LoadOrBuildCatalog(bool forceRebuild)
     {
         selectedPaths.Clear();
+        CancelInlineEdit();
         ClearThumbnailCache();
 
         if (string.IsNullOrEmpty(rootPath) || !Directory.Exists(rootPath))
@@ -438,6 +445,7 @@ public class SharedPackageBrowser : EditorWindow
         if (GUILayout.Button(modeBtnLabel, GUILayout.Width(155)))
         {
             isZipOrganizerMode = !isZipOrganizerMode;
+            CancelInlineEdit();
             if (isZipOrganizerMode)
             {
                 ScanDownloadsFolder();
@@ -447,6 +455,7 @@ public class SharedPackageBrowser : EditorWindow
 
         if (GUILayout.Button("カタログ更新", GUILayout.Width(86)))
         {
+            CancelInlineEdit();
             ClearThumbnailCache();
             BuildAndSaveCatalog(preserveExpandedState: true);
         }
@@ -491,10 +500,14 @@ public class SharedPackageBrowser : EditorWindow
         }
 
         GUI.backgroundColor = selectedPaths.Count > 0 ? new Color(0.45f, 0.7f, 1f) : Color.white;
-        if (GUILayout.Button("別フォルダへ移動...", GUILayout.Width(125), GUILayout.Height(26)))
+        Rect moveBtnRect = GUILayoutUtility.GetRect(new GUIContent("一括移動 ▾"), GUI.skin.button, GUILayout.Width(96), GUILayout.Height(26));
+        if (GUI.Button(moveBtnRect, "一括移動 ▾"))
         {
             var targets = catalog.entries.Where(e => selectedPaths.Contains(e.relativePath)).ToList();
-            OpenMoveEntriesModal(targets);
+            if (targets.Count > 0)
+            {
+                PopupWindow.Show(moveBtnRect, new AssetActionPopup(this, targets, targets[0]));
+            }
         }
         GUI.enabled = true;
         GUI.backgroundColor = Color.white;
@@ -505,10 +518,87 @@ public class SharedPackageBrowser : EditorWindow
         }
 
         GUILayout.FlexibleSpace();
-        EditorGUILayout.LabelField($"カタログ: {catalog.entries.Count} 件 (右クリックで操作)", EditorStyles.miniLabel, GUILayout.Width(240));
+        EditorGUILayout.LabelField($"カタログ: {catalog.entries.Count} 件 (右クリックでミニメニュー)", EditorStyles.miniLabel, GUILayout.Width(245));
         EditorGUILayout.EndHorizontal();
 
         EditorGUILayout.EndVertical();
+    }
+
+    // =========================================================================
+    // インライン（その場）編集コントロール描画
+    // =========================================================================
+    public void StartInlineEdit(string mode, string target, string initialText)
+    {
+        inlineEditMode = mode;
+        inlineEditTarget = target;
+        inlineEditText = initialText ?? "";
+        inlineEditNeedsFocus = true;
+        if (mode == "create_subfolder" && !string.IsNullOrEmpty(target))
+        {
+            expandedFolders.Add(target);
+        }
+        Repaint();
+    }
+
+    public void CancelInlineEdit()
+    {
+        inlineEditMode = "";
+        inlineEditTarget = "";
+        inlineEditText = "";
+        inlineEditNeedsFocus = false;
+    }
+
+    private bool DrawInlineEditBox(Action<string> onCommit)
+    {
+        bool handled = false;
+        EditorGUILayout.BeginHorizontal();
+        GUI.SetNextControlName("InlineEditField");
+        inlineEditText = EditorGUILayout.TextField(inlineEditText, GUILayout.ExpandWidth(true));
+
+        if (inlineEditNeedsFocus)
+        {
+            EditorGUI.FocusTextInControl("InlineEditField");
+            inlineEditNeedsFocus = false;
+        }
+
+        Event e = Event.current;
+        if (e.type == EventType.KeyDown && GUI.GetNameOfFocusedControl() == "InlineEditField")
+        {
+            if (e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter)
+            {
+                string val = inlineEditText;
+                CancelInlineEdit();
+                e.Use();
+                onCommit?.Invoke(val);
+                return true;
+            }
+            else if (e.keyCode == KeyCode.Escape)
+            {
+                CancelInlineEdit();
+                e.Use();
+                Repaint();
+                return true;
+            }
+        }
+
+        GUI.backgroundColor = new Color(0.35f, 0.8f, 0.5f);
+        if (GUILayout.Button("✓", GUILayout.Width(22), GUILayout.Height(18)))
+        {
+            string val = inlineEditText;
+            CancelInlineEdit();
+            onCommit?.Invoke(val);
+            handled = true;
+        }
+        GUI.backgroundColor = new Color(0.9f, 0.45f, 0.45f);
+        if (GUILayout.Button("×", GUILayout.Width(22), GUILayout.Height(18)))
+        {
+            CancelInlineEdit();
+            Repaint();
+            handled = true;
+        }
+        GUI.backgroundColor = Color.white;
+        EditorGUILayout.EndHorizontal();
+        return handled;
     }
 
     // =========================================================================
@@ -855,8 +945,10 @@ public class SharedPackageBrowser : EditorWindow
     }
 
     // =========================================================================
-    // メインのアセットブラウザビュー（右クリックメニュー・移動・削除対応）
+    // メインのアセットブラウザビュー（ミニ操作カード＋インライン編集対応）
     // =========================================================================
+    public List<string> GetAllFolders() => allFolders;
+
     private void DrawLeftSidebar()
     {
         EditorGUILayout.BeginVertical(EditorStyles.helpBox, GUILayout.Width(sidebarWidth), GUILayout.ExpandHeight(true));
@@ -919,20 +1011,52 @@ public class SharedPackageBrowser : EditorWindow
                 GUILayout.Space(16f);
             }
 
-            GUI.backgroundColor = isActive ? new Color(0.35f, 0.6f, 0.95f) : Color.white;
-            if (GUILayout.Button(new GUIContent(label, folder), leftBtnStyle, GUILayout.ExpandWidth(true)))
+            if (inlineEditMode == "rename_folder" && string.Equals(inlineEditTarget, folder, StringComparison.OrdinalIgnoreCase))
             {
-                selectedFolderFilter = folder;
+                if (DrawInlineEditBox(newName =>
+                {
+                    RenameFolder(folder, newName);
+                    GUIUtility.ExitGUI();
+                }))
+                {
+                    EditorGUILayout.EndHorizontal();
+                    break;
+                }
             }
-            GUI.backgroundColor = Color.white;
+            else
+            {
+                GUI.backgroundColor = isActive ? new Color(0.35f, 0.6f, 0.95f) : Color.white;
+                if (GUILayout.Button(new GUIContent(label, folder), leftBtnStyle, GUILayout.ExpandWidth(true)))
+                {
+                    selectedFolderFilter = folder;
+                }
+                GUI.backgroundColor = Color.white;
+            }
 
             EditorGUILayout.EndHorizontal();
 
-            // フォルダ行の右クリックメニュー
+            // サブフォルダその場新規作成入力ボックス
+            if (inlineEditMode == "create_subfolder" && string.Equals(inlineEditTarget, folder, StringComparison.OrdinalIgnoreCase))
+            {
+                EditorGUILayout.BeginHorizontal();
+                GUILayout.Space((depth + 1) * 14f + 16f);
+                if (DrawInlineEditBox(newSub =>
+                {
+                    CreateSubFolderInTarget(folder, newSub);
+                    GUIUtility.ExitGUI();
+                }))
+                {
+                    EditorGUILayout.EndHorizontal();
+                    break;
+                }
+                EditorGUILayout.EndHorizontal();
+            }
+
+            // フォルダ行の右クリックでミニ操作カード表示
             if (Event.current.type == EventType.ContextClick && rowRect.Contains(Event.current.mousePosition))
             {
                 selectedFolderFilter = folder;
-                ShowFolderContextMenu(folder);
+                PopupWindow.Show(new Rect(Event.current.mousePosition, Vector2.zero), new FolderActionPopup(this, folder));
                 Event.current.Use();
             }
         }
@@ -965,69 +1089,14 @@ public class SharedPackageBrowser : EditorWindow
 
         if (GUILayout.Button("エクスプローラーで開く", GUILayout.Height(22)))
         {
-            OpenSelectedFolderInExplorer();
+            OpenFolderInExplorer(selectedFolderFilter);
         }
         EditorGUILayout.EndVertical();
 
         EditorGUILayout.EndVertical();
     }
 
-    private void ShowFolderContextMenu(string folderRelPath)
-    {
-        var menu = new GenericMenu();
-        menu.AddItem(new GUIContent("サブフォルダを作成..."), false, () =>
-        {
-            BrowserTextInputModal.Show("サブフォルダ作成", $"「{folderRelPath}」内に作成するフォルダ名:", "", input =>
-            {
-                CreateSubFolderInTarget(folderRelPath, input);
-            });
-        });
-
-        bool isDefaultRootCategory = DefaultCategoryFolders.Any(c => c.Equals(folderRelPath, StringComparison.OrdinalIgnoreCase));
-        if (!isDefaultRootCategory)
-        {
-            menu.AddItem(new GUIContent("フォルダ名を変更 (リネーム)..."), false, () =>
-            {
-                string currentName = folderRelPath.Split('/').Last();
-                BrowserTextInputModal.Show("フォルダ名変更", "新しいフォルダ名:", currentName, input =>
-                {
-                    RenameFolder(folderRelPath, input);
-                });
-            });
-
-            menu.AddItem(new GUIContent("別のフォルダへ移動..."), false, () =>
-            {
-                var candidates = allFolders
-                    .Where(f => !f.Equals(folderRelPath, StringComparison.OrdinalIgnoreCase) && !f.StartsWith(folderRelPath + "/", StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-                BrowserFolderMoveModal.Show($"フォルダ「{folderRelPath.Split('/').Last()}」の移動先", candidates, (destFolder, newSub) =>
-                {
-                    MoveFolderToDestination(folderRelPath, destFolder, newSub);
-                });
-            });
-        }
-        else
-        {
-            menu.AddDisabledItem(new GUIContent("フォルダ名を変更 (基本カテゴリは固定)"));
-        }
-
-        menu.AddSeparator("");
-        menu.AddItem(new GUIContent("エクスプローラーで開く"), false, () =>
-        {
-            selectedFolderFilter = folderRelPath;
-            OpenSelectedFolderInExplorer();
-        });
-
-        menu.AddSeparator("");
-        menu.AddItem(new GUIContent("フォルダを削除..."), false, () =>
-        {
-            DeleteFolderWithConfirmation(folderRelPath);
-        });
-
-        menu.ShowAsContext();
-    }
-
-    private void CreateSubFolderInTarget(string parentRelPath, string rawName)
+    public void CreateSubFolderInTarget(string parentRelPath, string rawName)
     {
         string trimmed = SanitizeFileName(rawName);
         if (string.IsNullOrEmpty(trimmed) || !Directory.Exists(rootPath)) return;
@@ -1051,7 +1120,7 @@ public class SharedPackageBrowser : EditorWindow
         Repaint();
     }
 
-    private void RenameFolder(string folderRelPath, string rawNewName)
+    public void RenameFolder(string folderRelPath, string rawNewName)
     {
         string newName = SanitizeFileName(rawNewName);
         if (string.IsNullOrEmpty(newName)) return;
@@ -1082,19 +1151,12 @@ public class SharedPackageBrowser : EditorWindow
         }
     }
 
-    private void MoveFolderToDestination(string srcFolderRelPath, string destParentRelPath, string optionalNewSub)
+    public void MoveFolderToDestination(string srcFolderRelPath, string destParentRelPath)
     {
         string srcFull = Path.Combine(rootPath, srcFolderRelPath);
         if (!Directory.Exists(srcFull)) return;
 
         string destBase = string.IsNullOrEmpty(destParentRelPath) ? rootPath : Path.Combine(rootPath, destParentRelPath);
-        string cleanSub = SanitizeRelativeSubPath(optionalNewSub);
-        if (!string.IsNullOrEmpty(cleanSub))
-        {
-            destBase = Path.Combine(destBase, cleanSub);
-            Directory.CreateDirectory(destBase);
-        }
-
         string folderName = Path.GetFileName(srcFull);
         string destFull = Path.Combine(destBase, folderName);
 
@@ -1110,6 +1172,10 @@ public class SharedPackageBrowser : EditorWindow
         try
         {
             Directory.Move(srcFull, destFull);
+            if (!string.IsNullOrEmpty(destParentRelPath))
+            {
+                expandedFolders.Add(destParentRelPath);
+            }
             ClearThumbnailCache();
             BuildAndSaveCatalog(preserveExpandedState: true);
             Repaint();
@@ -1120,7 +1186,7 @@ public class SharedPackageBrowser : EditorWindow
         }
     }
 
-    private void DeleteFolderWithConfirmation(string folderRelPath)
+    public void DeleteFolderWithConfirmation(string folderRelPath)
     {
         if (string.IsNullOrEmpty(folderRelPath)) return;
 
@@ -1160,13 +1226,13 @@ public class SharedPackageBrowser : EditorWindow
         }
     }
 
-    private void OpenSelectedFolderInExplorer()
+    public void OpenFolderInExplorer(string folderRelPath)
     {
         if (!Directory.Exists(rootPath)) return;
 
-        string targetDir = string.IsNullOrEmpty(selectedFolderFilter)
+        string targetDir = string.IsNullOrEmpty(folderRelPath)
             ? rootPath
-            : Path.Combine(rootPath, selectedFolderFilter);
+            : Path.Combine(rootPath, folderRelPath);
 
         if (!Directory.Exists(targetDir)) targetDir = rootPath;
 
@@ -1177,6 +1243,15 @@ public class SharedPackageBrowser : EditorWindow
         catch (Exception ex)
         {
             Debug.LogWarning($"[SharedPackageBrowser] フォルダを開けませんでした: {ex.Message}");
+        }
+    }
+
+    public void RevealAssetInExplorer(AssetEntry entry)
+    {
+        string fullPath = Path.Combine(rootPath, entry.relativePath);
+        if (File.Exists(fullPath))
+        {
+            Process.Start("explorer.exe", $"/select,\"{fullPath}\"");
         }
     }
 
@@ -1277,7 +1352,6 @@ public class SharedPackageBrowser : EditorWindow
             GUI.contentColor = Color.white;
         }
 
-        // 左クリックで選択トグル
         if (Event.current.type == EventType.MouseDown && Event.current.button == 0 && thumbRect.Contains(Event.current.mousePosition))
         {
             if (isSelected) selectedPaths.Remove(entry.relativePath);
@@ -1286,8 +1360,25 @@ public class SharedPackageBrowser : EditorWindow
             Repaint();
         }
 
-        var nameStyle = new GUIStyle(EditorStyles.label) { clipping = TextClipping.Clip };
-        EditorGUILayout.LabelField(new GUIContent(entry.fileName, entry.relativePath), nameStyle);
+        // ファイル名表示 または その場（インライン）リネーム入力
+        if (inlineEditMode == "rename_asset" && string.Equals(inlineEditTarget, entry.relativePath, StringComparison.OrdinalIgnoreCase))
+        {
+            if (DrawInlineEditBox(newBaseName =>
+            {
+                RenameAssetFile(entry, newBaseName);
+                GUIUtility.ExitGUI();
+            }))
+            {
+                EditorGUILayout.EndVertical();
+                return;
+            }
+        }
+        else
+        {
+            var nameStyle = new GUIStyle(EditorStyles.label) { clipping = TextClipping.Clip };
+            EditorGUILayout.LabelField(new GUIContent(entry.fileName, entry.relativePath), nameStyle);
+        }
+
         EditorGUILayout.LabelField($"{entry.folderPath} ({FormatSize(entry.fileSize)})", EditorStyles.miniLabel);
 
         if (GUILayout.Button("コピー導入", GUILayout.Height(20)))
@@ -1297,112 +1388,29 @@ public class SharedPackageBrowser : EditorWindow
 
         EditorGUILayout.EndVertical();
 
-        // カード全体の右クリックメニュー
+        // カード全体の右クリックでミニ操作カードを表示
         if (Event.current.type == EventType.ContextClick && cardRect.Contains(Event.current.mousePosition))
         {
-            ShowAssetCardContextMenu(entry);
+            List<AssetEntry> targets;
+            if (selectedPaths.Contains(entry.relativePath) && selectedPaths.Count > 1)
+            {
+                targets = catalog.entries.Where(e => selectedPaths.Contains(e.relativePath)).ToList();
+            }
+            else
+            {
+                targets = new List<AssetEntry> { entry };
+            }
+
+            PopupWindow.Show(new Rect(Event.current.mousePosition, Vector2.zero), new AssetActionPopup(this, targets, entry));
             Event.current.Use();
         }
     }
 
-    private void ShowAssetCardContextMenu(AssetEntry clickedEntry)
-    {
-        // すでに選択されているカードなら選択全件を対象、そうでなければ右クリックした単体を対象にする
-        List<AssetEntry> targets;
-        if (selectedPaths.Contains(clickedEntry.relativePath) && selectedPaths.Count > 1)
-        {
-            targets = catalog.entries.Where(e => selectedPaths.Contains(e.relativePath)).ToList();
-        }
-        else
-        {
-            targets = new List<AssetEntry> { clickedEntry };
-        }
-
-        var menu = new GenericMenu();
-        string countSuffix = targets.Count > 1 ? $" ({targets.Count}件)" : "";
-
-        menu.AddItem(new GUIContent($"このプロジェクトへコピー導入{countSuffix}"), false, () =>
-        {
-            ImportEntries(targets);
-        });
-
-        menu.AddSeparator("");
-
-        menu.AddItem(new GUIContent($"別カテゴリ・フォルダへ移動...{countSuffix}"), false, () =>
-        {
-            OpenMoveEntriesModal(targets);
-        });
-
-        // 親フォルダがカテゴリ直下より深い（サブフォルダに入っている）場合、親フォルダ丸ごと移動メニューも表示
-        if (!string.IsNullOrEmpty(clickedEntry.folderPath) && clickedEntry.folderPath.Contains("/"))
-        {
-            string parentFolder = clickedEntry.folderPath;
-            string parentName = parentFolder.Split('/').Last();
-            menu.AddItem(new GUIContent($"親フォルダ「{parentName}」ごと別カテゴリへ移動..."), false, () =>
-            {
-                var candidates = allFolders
-                    .Where(f => !f.Equals(parentFolder, StringComparison.OrdinalIgnoreCase) && !f.StartsWith(parentFolder + "/", StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-                BrowserFolderMoveModal.Show($"親フォルダ「{parentName}」の移動先", candidates, (destFolder, newSub) =>
-                {
-                    MoveFolderToDestination(parentFolder, destFolder, newSub);
-                });
-            });
-        }
-
-        if (targets.Count == 1)
-        {
-            menu.AddItem(new GUIContent("ファイル名を変更 (リネーム)..."), false, () =>
-            {
-                string baseName = Path.GetFileNameWithoutExtension(clickedEntry.fileName);
-                BrowserTextInputModal.Show("ファイル名変更", $"新しいファイル名 (拡張子 {clickedEntry.extension} は自動維持):", baseName, input =>
-                {
-                    RenameAssetFile(clickedEntry, input);
-                });
-            });
-        }
-
-        menu.AddSeparator("");
-
-        menu.AddItem(new GUIContent("エクスプローラーで場所を開く"), false, () =>
-        {
-            string fullPath = Path.Combine(rootPath, clickedEntry.relativePath);
-            if (File.Exists(fullPath))
-            {
-                Process.Start("explorer.exe", $"/select,\"{fullPath}\"");
-            }
-        });
-
-        menu.AddSeparator("");
-
-        menu.AddItem(new GUIContent($"共通フォルダから削除...{countSuffix}"), false, () =>
-        {
-            DeleteEntriesWithConfirmation(targets);
-        });
-
-        menu.ShowAsContext();
-    }
-
-    private void OpenMoveEntriesModal(List<AssetEntry> targets)
-    {
-        if (targets == null || targets.Count == 0) return;
-        string title = targets.Count == 1
-            ? $"「{targets[0].fileName}」の移動先を選択"
-            : $"選択した {targets.Count} 件の移動先を選択";
-
-        BrowserFolderMoveModal.Show(title, allFolders, (destFolder, newSub) =>
-        {
-            MoveEntriesToFolder(targets, destFolder, newSub);
-        });
-    }
-
-    private void MoveEntriesToFolder(List<AssetEntry> targets, string destRelFolder, string optionalNewSub)
+    public void MoveEntriesToFolder(List<AssetEntry> targets, string destRelFolder)
     {
         string destBase = string.IsNullOrEmpty(destRelFolder) ? rootPath : Path.Combine(rootPath, destRelFolder);
-        string cleanSub = SanitizeRelativeSubPath(optionalNewSub);
-        if (!string.IsNullOrEmpty(cleanSub))
+        if (!Directory.Exists(destBase))
         {
-            destBase = Path.Combine(destBase, cleanSub);
             Directory.CreateDirectory(destBase);
         }
 
@@ -1442,7 +1450,7 @@ public class SharedPackageBrowser : EditorWindow
         }
     }
 
-    private void RenameAssetFile(AssetEntry entry, string rawNewBaseName)
+    public void RenameAssetFile(AssetEntry entry, string rawNewBaseName)
     {
         string newBase = SanitizeFileName(rawNewBaseName);
         if (string.IsNullOrEmpty(newBase)) return;
@@ -1475,7 +1483,7 @@ public class SharedPackageBrowser : EditorWindow
         }
     }
 
-    private void DeleteEntriesWithConfirmation(List<AssetEntry> targets)
+    public void DeleteEntriesWithConfirmation(List<AssetEntry> targets)
     {
         if (targets == null || targets.Count == 0) return;
 
@@ -1529,7 +1537,7 @@ public class SharedPackageBrowser : EditorWindow
         }).ToList();
     }
 
-    private void ImportEntries(List<AssetEntry> targets)
+    public void ImportEntries(List<AssetEntry> targets)
     {
         bool needRefresh = false;
 
@@ -1607,146 +1615,275 @@ public class SharedPackageBrowser : EditorWindow
 }
 
 // =============================================================================
-// テキスト入力ダイアログ（フォルダ作成・リネーム用）
+// アセットカード右クリック用 ミニ操作カード (PopupWindow)
 // =============================================================================
-public class BrowserTextInputModal : EditorWindow
+public class AssetActionPopup : PopupWindowContent
 {
-    private string message;
-    private string inputText;
-    private Action<string> onConfirm;
-    private bool focusedOnce = false;
+    private readonly SharedPackageBrowser browser;
+    private readonly List<SharedPackageBrowser.AssetEntry> targets;
+    private readonly SharedPackageBrowser.AssetEntry primaryEntry;
+    private bool moveParentFolder = false;
+    private int selectedFolderIdx = 0;
+    private readonly List<string> folderList;
 
-    public static void Show(string title, string message, string initialText, Action<string> onConfirm)
+    public AssetActionPopup(SharedPackageBrowser browser, List<SharedPackageBrowser.AssetEntry> targets, SharedPackageBrowser.AssetEntry primaryEntry)
     {
-        var win = CreateInstance<BrowserTextInputModal>();
-        win.titleContent = new GUIContent(title);
-        win.message = message;
-        win.inputText = initialText ?? "";
-        win.onConfirm = onConfirm;
-        win.minSize = new Vector2(380, 120);
-        win.maxSize = new Vector2(520, 140);
-        win.ShowUtility();
+        this.browser = browser;
+        this.targets = targets;
+        this.primaryEntry = primaryEntry;
+        this.folderList = browser.GetAllFolders().ToList();
+        if (this.folderList.Count == 0)
+        {
+            this.folderList.AddRange(SharedPackageBrowser.DefaultCategoryFolders);
+        }
     }
 
-    private void OnGUI()
+    private bool CanMoveParentFolder()
     {
-        EditorGUILayout.Space(8);
-        EditorGUILayout.LabelField(message, EditorStyles.wordWrappedLabel);
-        EditorGUILayout.Space(4);
+        return targets.Count == 1 &&
+               !string.IsNullOrEmpty(primaryEntry.folderPath) &&
+               primaryEntry.folderPath.Contains("/");
+    }
 
-        GUI.SetNextControlName("InputField");
-        inputText = EditorGUILayout.TextField(inputText);
-        if (!focusedOnce)
-        {
-            EditorGUI.FocusTextInControl("InputField");
-            focusedOnce = true;
-        }
+    public override Vector2 GetWindowSize()
+    {
+        float height = CanMoveParentFolder() ? 225f : 202f;
+        return new Vector2(246f, height);
+    }
 
-        if (Event.current.type == EventType.KeyDown && Event.current.keyCode == KeyCode.Return)
-        {
-            ConfirmAndClose();
-            Event.current.Use();
-        }
+    public override void OnGUI(Rect rect)
+    {
+        EditorGUILayout.BeginVertical(EditorStyles.helpBox);
 
-        EditorGUILayout.Space(10);
+        string headerTitle = targets.Count > 1
+            ? $"選択中の {targets.Count} 件を操作"
+            : primaryEntry.fileName;
+        EditorGUILayout.LabelField(headerTitle, EditorStyles.boldLabel);
+
+        // クイック操作バー
         EditorGUILayout.BeginHorizontal();
-        GUILayout.FlexibleSpace();
-        if (GUILayout.Button("キャンセル", GUILayout.Width(85), GUILayout.Height(24)))
+        GUI.backgroundColor = new Color(0.35f, 0.78f, 0.48f);
+        if (GUILayout.Button("コピー導入", GUILayout.Height(24)))
         {
-            Close();
-        }
-        GUI.backgroundColor = new Color(0.35f, 0.75f, 0.45f);
-        if (GUILayout.Button("OK", GUILayout.Width(85), GUILayout.Height(24)))
-        {
-            ConfirmAndClose();
+            editorWindow.Close();
+            browser.ImportEntries(targets);
+            return;
         }
         GUI.backgroundColor = Color.white;
+
+        if (targets.Count == 1 && GUILayout.Button("名前変更", GUILayout.Width(64), GUILayout.Height(24)))
+        {
+            string baseName = Path.GetFileNameWithoutExtension(primaryEntry.fileName);
+            editorWindow.Close();
+            browser.StartInlineEdit("rename_asset", primaryEntry.relativePath, baseName);
+            return;
+        }
+
+        if (GUILayout.Button("Explorer", GUILayout.Width(62), GUILayout.Height(24)))
+        {
+            editorWindow.Close();
+            browser.RevealAssetInExplorer(primaryEntry);
+            return;
+        }
         EditorGUILayout.EndHorizontal();
+
+        EditorGUILayout.Space(4);
+
+        // ワンクリックカテゴリ移動（3×2グリッド）
+        EditorGUILayout.LabelField("ワンクリック移動:", EditorStyles.miniLabel);
+
+        if (CanMoveParentFolder())
+        {
+            string parentName = primaryEntry.folderPath.Split('/').Last();
+            moveParentFolder = EditorGUILayout.ToggleLeft($"親フォルダ「{parentName}」ごと移動", moveParentFolder);
+        }
+
+        string[] cats = SharedPackageBrowser.DefaultCategoryFolders;
+        for (int row = 0; row < 2; row++)
+        {
+            EditorGUILayout.BeginHorizontal();
+            for (int col = 0; col < 3; col++)
+            {
+                int idx = row * 3 + col;
+                if (idx >= cats.Length) break;
+                string cat = cats[idx];
+
+                GUI.backgroundColor = new Color(0.55f, 0.8f, 1f);
+                if (GUILayout.Button(cat, GUILayout.Height(24)))
+                {
+                    editorWindow.Close();
+                    ExecuteMove(cat);
+                    return;
+                }
+                GUI.backgroundColor = Color.white;
+            }
+            EditorGUILayout.EndHorizontal();
+        }
+
+        EditorGUILayout.Space(4);
+
+        // サブフォルダ指定移動（ドロップダウン）
+        EditorGUILayout.BeginHorizontal();
+        selectedFolderIdx = Mathf.Clamp(selectedFolderIdx, 0, folderList.Count - 1);
+        selectedFolderIdx = EditorGUILayout.Popup(selectedFolderIdx, folderList.ToArray(), GUILayout.ExpandWidth(true));
+        if (GUILayout.Button("移動", GUILayout.Width(44), GUILayout.Height(19)))
+        {
+            string dest = folderList[selectedFolderIdx];
+            editorWindow.Close();
+            ExecuteMove(dest);
+            return;
+        }
+        EditorGUILayout.EndHorizontal();
+
+        EditorGUILayout.Space(4);
+
+        // 削除ボタン
+        GUI.backgroundColor = new Color(0.95f, 0.45f, 0.45f);
+        if (GUILayout.Button("共通フォルダから削除...", GUILayout.Height(22)))
+        {
+            editorWindow.Close();
+            browser.DeleteEntriesWithConfirmation(targets);
+            return;
+        }
+        GUI.backgroundColor = Color.white;
+
+        EditorGUILayout.EndVertical();
     }
 
-    private void ConfirmAndClose()
+    private void ExecuteMove(string destinationFolder)
     {
-        var cb = onConfirm;
-        string val = inputText;
-        Close();
-        cb?.Invoke(val);
+        if (moveParentFolder && CanMoveParentFolder())
+        {
+            browser.MoveFolderToDestination(primaryEntry.folderPath, destinationFolder);
+        }
+        else
+        {
+            browser.MoveEntriesToFolder(targets, destinationFolder);
+        }
     }
 }
 
 // =============================================================================
-// 移動先フォルダ選択ダイアログ（カテゴリ・サブフォルダ移動用）
+// 左フォルダツリー右クリック用 ミニ操作カード (PopupWindow)
 // =============================================================================
-public class BrowserFolderMoveModal : EditorWindow
+public class FolderActionPopup : PopupWindowContent
 {
-    private List<string> folders = new List<string>();
-    private string selectedFolder = "";
-    private string newSubFolder = "";
-    private Vector2 scrollPos;
-    private Action<string, string> onMove;
+    private readonly SharedPackageBrowser browser;
+    private readonly string folderRelPath;
+    private readonly bool isDefaultRoot;
+    private int selectedDestIdx = 0;
+    private readonly List<string> moveCandidates;
 
-    public static void Show(string title, List<string> folderList, Action<string, string> onMove)
+    public FolderActionPopup(SharedPackageBrowser browser, string folderRelPath)
     {
-        var win = CreateInstance<BrowserFolderMoveModal>();
-        win.titleContent = new GUIContent(title);
-        win.folders = folderList ?? new List<string>();
-        win.selectedFolder = win.folders.FirstOrDefault() ?? "";
-        win.onMove = onMove;
-        win.minSize = new Vector2(400, 380);
-        win.ShowUtility();
+        this.browser = browser;
+        this.folderRelPath = folderRelPath;
+        this.isDefaultRoot = SharedPackageBrowser.DefaultCategoryFolders
+            .Any(c => c.Equals(folderRelPath, StringComparison.OrdinalIgnoreCase));
+
+        this.moveCandidates = browser.GetAllFolders()
+            .Where(f => !f.Equals(folderRelPath, StringComparison.OrdinalIgnoreCase) &&
+                        !f.StartsWith(folderRelPath + "/", StringComparison.OrdinalIgnoreCase))
+            .ToList();
     }
 
-    private void OnGUI()
+    public override Vector2 GetWindowSize()
     {
-        EditorGUILayout.Space(6);
-        EditorGUILayout.LabelField("移動先のカテゴリ・フォルダを選択してください:", EditorStyles.boldLabel);
+        return new Vector2(236f, isDefaultRoot ? 112f : 196f);
+    }
 
-        scrollPos = EditorGUILayout.BeginScrollView(scrollPos, EditorStyles.helpBox);
-        var btnStyle = new GUIStyle(EditorStyles.miniButton)
-        {
-            alignment = TextAnchor.MiddleLeft,
-            padding = new RectOffset(8, 4, 3, 3)
-        };
+    public override void OnGUI(Rect rect)
+    {
+        EditorGUILayout.BeginVertical(EditorStyles.helpBox);
 
-        foreach (string folder in folders)
-        {
-            int depth = folder.Count(c => c == '/');
-            string label = folder.Split('/').Last();
-            bool isSelected = string.Equals(selectedFolder, folder, StringComparison.OrdinalIgnoreCase);
+        string shortName = folderRelPath.Split('/').Last();
+        EditorGUILayout.LabelField($"📁 {shortName}", EditorStyles.boldLabel);
 
-            EditorGUILayout.BeginHorizontal();
-            if (depth > 0) GUILayout.Space(depth * 14f);
-            GUI.backgroundColor = isSelected ? new Color(0.35f, 0.65f, 1f) : Color.white;
-            if (GUILayout.Button($"{(depth == 0 ? "📁 " : "└ ")}{label}   ({folder})", btnStyle))
-            {
-                selectedFolder = folder;
-            }
-            GUI.backgroundColor = Color.white;
-            EditorGUILayout.EndHorizontal();
-        }
-        EditorGUILayout.EndScrollView();
-
-        EditorGUILayout.Space(4);
-        EditorGUILayout.LabelField("さらに新規サブフォルダを作って入れる場合（任意）:", EditorStyles.miniLabel);
-        newSubFolder = EditorGUILayout.TextField("サブフォルダ名:", newSubFolder);
-
-        EditorGUILayout.Space(8);
+        // クイックアクション
         EditorGUILayout.BeginHorizontal();
-        GUILayout.FlexibleSpace();
-        if (GUILayout.Button("キャンセル", GUILayout.Width(90), GUILayout.Height(26)))
+        GUI.backgroundColor = new Color(0.45f, 0.85f, 0.55f);
+        if (GUILayout.Button("+ サブフォルダ", GUILayout.Height(24)))
         {
-            Close();
-        }
-        GUI.backgroundColor = new Color(0.35f, 0.75f, 0.45f);
-        if (GUILayout.Button("ここへ移動する", GUILayout.Width(115), GUILayout.Height(26)))
-        {
-            var cb = onMove;
-            string dest = selectedFolder;
-            string sub = newSubFolder;
-            Close();
-            cb?.Invoke(dest, sub);
+            editorWindow.Close();
+            browser.StartInlineEdit("create_subfolder", folderRelPath, "");
+            return;
         }
         GUI.backgroundColor = Color.white;
+
+        if (!isDefaultRoot && GUILayout.Button("名前変更", GUILayout.Width(64), GUILayout.Height(24)))
+        {
+            editorWindow.Close();
+            browser.StartInlineEdit("rename_folder", folderRelPath, shortName);
+            return;
+        }
+
+        if (GUILayout.Button("Explorer", GUILayout.Width(62), GUILayout.Height(24)))
+        {
+            editorWindow.Close();
+            browser.OpenFolderInExplorer(folderRelPath);
+            return;
+        }
         EditorGUILayout.EndHorizontal();
-        EditorGUILayout.Space(4);
+
+        if (!isDefaultRoot)
+        {
+            EditorGUILayout.Space(4);
+            EditorGUILayout.LabelField("別カテゴリへワンクリック移動:", EditorStyles.miniLabel);
+
+            string[] cats = SharedPackageBrowser.DefaultCategoryFolders;
+            for (int row = 0; row < 2; row++)
+            {
+                EditorGUILayout.BeginHorizontal();
+                for (int col = 0; col < 3; col++)
+                {
+                    int idx = row * 3 + col;
+                    if (idx >= cats.Length) break;
+                    string cat = cats[idx];
+
+                    GUI.backgroundColor = new Color(0.55f, 0.8f, 1f);
+                    if (GUILayout.Button(cat, GUILayout.Height(22)))
+                    {
+                        editorWindow.Close();
+                        browser.MoveFolderToDestination(folderRelPath, cat);
+                        return;
+                    }
+                    GUI.backgroundColor = Color.white;
+                }
+                EditorGUILayout.EndHorizontal();
+            }
+
+            if (moveCandidates.Count > 0)
+            {
+                EditorGUILayout.Space(2);
+                EditorGUILayout.BeginHorizontal();
+                selectedDestIdx = Mathf.Clamp(selectedDestIdx, 0, moveCandidates.Count - 1);
+                selectedDestIdx = EditorGUILayout.Popup(selectedDestIdx, moveCandidates.ToArray(), GUILayout.ExpandWidth(true));
+                if (GUILayout.Button("移動", GUILayout.Width(42), GUILayout.Height(19)))
+                {
+                    string dest = moveCandidates[selectedDestIdx];
+                    editorWindow.Close();
+                    browser.MoveFolderToDestination(folderRelPath, dest);
+                    return;
+                }
+                EditorGUILayout.EndHorizontal();
+            }
+
+            EditorGUILayout.Space(4);
+            GUI.backgroundColor = new Color(0.95f, 0.45f, 0.45f);
+            if (GUILayout.Button("フォルダを削除...", GUILayout.Height(22)))
+            {
+                editorWindow.Close();
+                browser.DeleteFolderWithConfirmation(folderRelPath);
+                return;
+            }
+            GUI.backgroundColor = Color.white;
+        }
+        else
+        {
+            EditorGUILayout.Space(4);
+            EditorGUILayout.LabelField("※ 基本カテゴリは移動・削除不可", EditorStyles.miniLabel);
+        }
+
+        EditorGUILayout.EndVertical();
     }
 }
