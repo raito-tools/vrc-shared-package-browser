@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
+using System.Text;
 using UnityEditor;
 using UnityEngine;
 using Debug = UnityEngine.Debug;
@@ -10,6 +12,7 @@ using Debug = UnityEngine.Debug;
 public class SharedPackageBrowser : EditorWindow
 {
     private const string PrefKeyRootPath = "SharedPackageBrowser_RootPath";
+    private const string PrefKeyDownloadsPath = "SharedPackageBrowser_DownloadsPath";
     private const string PrefKeyCardWidth = "SharedPackageBrowser_CardWidth";
     private const string PrefKeySidebarWidth = "SharedPackageBrowser_SidebarWidth";
     private const string CatalogFileName = "_catalog.json";
@@ -45,7 +48,19 @@ public class SharedPackageBrowser : EditorWindow
         public List<AssetEntry> entries = new List<AssetEntry>();
     }
 
+    private class ZipQueueItem
+    {
+        public string zipFullPath;
+        public string zipFileName;
+        public long fileSize;
+        public DateTime lastWriteTime;
+        public bool selected;
+        public int categoryIndex;
+        public string subFolder;
+    }
+
     private string rootPath = "";
+    private string downloadsPath = "";
     private string searchQuery = "";
     private string selectedFolderFilter = "";
     private string newSubFolderName = "";
@@ -53,6 +68,12 @@ public class SharedPackageBrowser : EditorWindow
     private float cardWidth = 175f;
     private float sidebarWidth = 240f;
     private bool isResizingSidebar = false;
+
+    private bool isZipOrganizerMode = false;
+    private bool deleteZipAfterExtract = false;
+    private string zipSearchQuery = "";
+    private List<ZipQueueItem> zipQueue = new List<ZipQueueItem>();
+    private Vector2 zipScrollPos;
 
     private Vector2 leftScrollPos;
     private Vector2 rightScrollPos;
@@ -70,14 +91,17 @@ public class SharedPackageBrowser : EditorWindow
     public static void ShowWindow()
     {
         var win = GetWindow<SharedPackageBrowser>("Shared Asset Browser");
-        win.minSize = new Vector2(820, 500);
+        win.minSize = new Vector2(860, 520);
     }
 
     private void OnEnable()
     {
         rootPath = EditorPrefs.GetString(PrefKeyRootPath, rootPath);
+        string defaultDl = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        downloadsPath = EditorPrefs.GetString(PrefKeyDownloadsPath, defaultDl);
         cardWidth = EditorPrefs.GetFloat(PrefKeyCardWidth, 175f);
         sidebarWidth = EditorPrefs.GetFloat(PrefKeySidebarWidth, 240f);
+
         EnsureDefaultCategoryFolders();
         LoadOrBuildCatalog(forceRebuild: false);
     }
@@ -186,7 +210,8 @@ public class SharedPackageBrowser : EditorWindow
                     {
                         string n = Path.GetFileNameWithoutExtension(img).ToLowerInvariant();
                         return n.Contains("thumb") || n.Contains("preview") || n.Contains("icon");
-                    });
+                    })
+                    ?? imgs.FirstOrDefault();
 
                 if (!string.IsNullOrEmpty(matched))
                 {
@@ -226,7 +251,6 @@ public class SharedPackageBrowser : EditorWindow
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foldersWithChildren.Clear();
 
-        // 空のカテゴリフォルダも含めてツリーに表示するため実ディレクトリも取得
         if (Directory.Exists(rootPath))
         {
             foreach (string fullDir in Directory.GetDirectories(rootPath, "*", SearchOption.AllDirectories))
@@ -247,7 +271,6 @@ public class SharedPackageBrowser : EditorWindow
             }
         }
 
-        // 6大カテゴリを優先順で先頭に並べ、それ以外は名前順でソート
         var priorityOrder = DefaultCategoryFolders
             .Select((name, idx) => new { name, idx })
             .ToDictionary(x => x.name, x => x.idx, StringComparer.OrdinalIgnoreCase);
@@ -332,7 +355,13 @@ public class SharedPackageBrowser : EditorWindow
 
         if (!Directory.Exists(rootPath))
         {
-            EditorGUILayout.HelpBox("共通フォルダが存在しません。「参照...」からフォルダを指定してください。", MessageType.Warning);
+            EditorGUILayout.HelpBox("共通フォルダが存在しません。「参照...」から管理用フォルダを指定してください。", MessageType.Warning);
+            return;
+        }
+
+        if (isZipOrganizerMode)
+        {
+            DrawZipOrganizerView();
             return;
         }
 
@@ -379,7 +408,6 @@ public class SharedPackageBrowser : EditorWindow
     {
         EditorGUILayout.BeginVertical(EditorStyles.helpBox);
 
-        // 1段目: パス設定 & カタログ更新
         EditorGUILayout.BeginHorizontal();
         EditorGUILayout.LabelField("共通フォルダ:", GUILayout.Width(76));
         string newPath = EditorGUILayout.TextField(rootPath);
@@ -399,13 +427,31 @@ public class SharedPackageBrowser : EditorWindow
                 LoadOrBuildCatalog(forceRebuild: false);
             }
         }
+
+        GUI.backgroundColor = isZipOrganizerMode ? new Color(1f, 0.78f, 0.35f) : new Color(0.55f, 0.85f, 1f);
+        string modeBtnLabel = isZipOrganizerMode ? "← アセット一覧へ戻る" : "📥 ダウンロードZIP展開";
+        if (GUILayout.Button(modeBtnLabel, GUILayout.Width(155)))
+        {
+            isZipOrganizerMode = !isZipOrganizerMode;
+            if (isZipOrganizerMode)
+            {
+                ScanDownloadsFolder();
+            }
+        }
+        GUI.backgroundColor = Color.white;
+
         if (GUILayout.Button("カタログ更新", GUILayout.Width(86)))
         {
             LoadOrBuildCatalog(forceRebuild: true);
         }
         EditorGUILayout.EndHorizontal();
 
-        // 2段目: カテゴリタブ & 検索 & カードサイズ
+        if (isZipOrganizerMode)
+        {
+            EditorGUILayout.EndVertical();
+            return;
+        }
+
         EditorGUILayout.BeginHorizontal();
         selectedCategoryTab = GUILayout.Toolbar(selectedCategoryTab, CategoryTabs, GUILayout.Width(450));
 
@@ -428,7 +474,6 @@ public class SharedPackageBrowser : EditorWindow
         }
         EditorGUILayout.EndHorizontal();
 
-        // 3段目: 一括アクションバー
         EditorGUILayout.BeginHorizontal();
         GUI.backgroundColor = selectedPaths.Count > 0 ? new Color(0.35f, 0.75f, 0.45f) : Color.white;
         GUI.enabled = selectedPaths.Count > 0;
@@ -453,11 +498,359 @@ public class SharedPackageBrowser : EditorWindow
         EditorGUILayout.EndVertical();
     }
 
+    // =========================================================================
+    // ダウンロードZIP カテゴライズ＆自動展開ビュー
+    // =========================================================================
+    private void ScanDownloadsFolder()
+    {
+        zipQueue.Clear();
+        if (string.IsNullOrEmpty(downloadsPath) || !Directory.Exists(downloadsPath)) return;
+
+        var zipFiles = Directory.GetFiles(downloadsPath, "*.zip", SearchOption.TopDirectoryOnly)
+            .Select(p => new FileInfo(p))
+            .OrderByDescending(f => f.LastWriteTime)
+            .ToList();
+
+        foreach (var fi in zipFiles)
+        {
+            int guessedCat = GuessCategoryIndex(fi.Name);
+            zipQueue.Add(new ZipQueueItem
+            {
+                zipFullPath = fi.FullName,
+                zipFileName = fi.Name,
+                fileSize = fi.Length,
+                lastWriteTime = fi.LastWriteTime,
+                selected = false,
+                categoryIndex = guessedCat,
+                subFolder = ""
+            });
+        }
+    }
+
+    private int GuessCategoryIndex(string fileName)
+    {
+        string lower = fileName.ToLowerInvariant();
+
+        if (lower.Contains("髪") || lower.Contains("hair") || lower.Contains("ポニテ") || lower.Contains("ツインテ") || lower.Contains("ボブ") || lower.Contains("bangs"))
+            return 3;
+        if (lower.Contains("メイク") || lower.Contains("makeup") || lower.Contains("eye") || lower.Contains("アイテクスチャ") || lower.Contains("ネイル") || lower.Contains("nail") || lower.Contains("skin") || lower.Contains("肌"))
+            return 2;
+        if (lower.Contains("tool") || lower.Contains("ツール") || lower.Contains("shader") || lower.Contains("シェーダー") || lower.Contains("liltoon") || lower.Contains("modular") || lower.Contains("optimizer") || lower.Contains("vrc"))
+            return 5;
+        if (lower.Contains("gimmick") || lower.Contains("ギミック") || lower.Contains("particle") || lower.Contains("パーティクル") || lower.Contains("pose") || lower.Contains("ポーズ") || lower.Contains("animation"))
+            return 4;
+        if (lower.Contains("素体") || lower.Contains("avatar") || lower.Contains("オリジナル3dモデル"))
+            return 0;
+
+        return 1;
+    }
+
+    private void DrawZipOrganizerView()
+    {
+        EditorGUILayout.BeginVertical(EditorStyles.helpBox, GUILayout.ExpandHeight(true));
+
+        EditorGUILayout.BeginHorizontal();
+        EditorGUILayout.LabelField("DLフォルダ:", GUILayout.Width(76));
+        string newDlPath = EditorGUILayout.TextField(downloadsPath);
+        if (newDlPath != downloadsPath)
+        {
+            downloadsPath = newDlPath;
+            EditorPrefs.SetString(PrefKeyDownloadsPath, downloadsPath);
+            ScanDownloadsFolder();
+        }
+        if (GUILayout.Button("参照...", GUILayout.Width(58)))
+        {
+            string picked = EditorUtility.OpenFolderPanel("ダウンロードフォルダを選択", downloadsPath, "");
+            if (!string.IsNullOrEmpty(picked))
+            {
+                downloadsPath = picked;
+                EditorPrefs.SetString(PrefKeyDownloadsPath, downloadsPath);
+                ScanDownloadsFolder();
+            }
+        }
+        if (GUILayout.Button("再スキャン", GUILayout.Width(82)))
+        {
+            ScanDownloadsFolder();
+        }
+        EditorGUILayout.EndHorizontal();
+
+        EditorGUILayout.BeginHorizontal();
+        EditorGUILayout.LabelField("ZIP検索:", GUILayout.Width(54));
+        zipSearchQuery = EditorGUILayout.TextField(zipSearchQuery, GUILayout.Width(220));
+        if (GUILayout.Button("×", GUILayout.Width(24)))
+        {
+            zipSearchQuery = "";
+            GUI.FocusControl(null);
+        }
+
+        GUILayout.Space(12);
+        deleteZipAfterExtract = EditorGUILayout.ToggleLeft("展開後に元のZIPを削除する", deleteZipAfterExtract, GUILayout.Width(185));
+
+        GUILayout.FlexibleSpace();
+        if (GUILayout.Button("すべて選択", GUILayout.Width(78)))
+        {
+            foreach (var item in zipQueue) item.selected = true;
+        }
+        if (GUILayout.Button("選択解除", GUILayout.Width(72)))
+        {
+            foreach (var item in zipQueue) item.selected = false;
+        }
+        EditorGUILayout.EndHorizontal();
+
+        EditorGUILayout.Space(4);
+
+        int selectedCount = zipQueue.Count(z => z.selected);
+        GUI.backgroundColor = selectedCount > 0 ? new Color(0.35f, 0.8f, 0.5f) : Color.white;
+        GUI.enabled = selectedCount > 0;
+        if (GUILayout.Button($"選択した {selectedCount} 個のZIPを指定カテゴリへ展開 ＆ カタログ更新", GUILayout.Height(30)))
+        {
+            ExecuteBatchZipExtract();
+        }
+        GUI.enabled = true;
+        GUI.backgroundColor = Color.white;
+
+        EditorGUILayout.Space(4);
+        EditorGUILayout.LabelField("展開先ルール: <共通フォルダ> \\ <カテゴリ> \\ (任意サブフォルダ) \\ <ZIP名フォルダ> \\ に解凍（同名二重フォルダは自動で1階層詰めます）", EditorStyles.miniLabel);
+
+        if (!Directory.Exists(downloadsPath))
+        {
+            EditorGUILayout.HelpBox("ダウンロードフォルダが見つかりません。「参照...」から指定してください。", MessageType.Warning);
+            EditorGUILayout.EndVertical();
+            return;
+        }
+
+        EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
+        GUILayout.Label("選択", GUILayout.Width(36));
+        GUILayout.Label("ZIPファイル名", GUILayout.ExpandWidth(true));
+        GUILayout.Label("サイズ", GUILayout.Width(65));
+        GUILayout.Label("展開先カテゴリ", GUILayout.Width(115));
+        GUILayout.Label("サブフォルダ(任意: Sio等)", GUILayout.Width(165));
+        GUILayout.Label("単体実行", GUILayout.Width(74));
+        EditorGUILayout.EndHorizontal();
+
+        zipScrollPos = EditorGUILayout.BeginScrollView(zipScrollPos);
+
+        string qLower = zipSearchQuery.ToLowerInvariant();
+        foreach (var item in zipQueue)
+        {
+            if (!string.IsNullOrEmpty(qLower) && !item.zipFileName.ToLowerInvariant().Contains(qLower))
+                continue;
+
+            GUI.backgroundColor = item.selected ? new Color(0.35f, 0.65f, 1f) : new Color(0.92f, 0.92f, 0.92f);
+            EditorGUILayout.BeginHorizontal("box");
+            GUI.backgroundColor = Color.white;
+
+            item.selected = EditorGUILayout.Toggle(item.selected, GUILayout.Width(28));
+            EditorGUILayout.LabelField(new GUIContent(item.zipFileName, $"{item.zipFileName}\n更新日時: {item.lastWriteTime:yyyy-MM-dd HH:mm}"), GUILayout.ExpandWidth(true));
+            EditorGUILayout.LabelField(FormatSize(item.fileSize), EditorStyles.miniLabel, GUILayout.Width(65));
+
+            item.categoryIndex = EditorGUILayout.Popup(item.categoryIndex, DefaultCategoryFolders, GUILayout.Width(110));
+            item.subFolder = EditorGUILayout.TextField(item.subFolder, GUILayout.Width(160));
+
+            if (GUILayout.Button("これだけ展開", GUILayout.Width(76)))
+            {
+                ExtractSingleZipItem(item);
+                ScanDownloadsFolder();
+                LoadOrBuildCatalog(forceRebuild: true);
+                GUIUtility.ExitGUI();
+            }
+
+            EditorGUILayout.EndHorizontal();
+        }
+
+        if (zipQueue.Count == 0)
+        {
+            EditorGUILayout.HelpBox("ダウンロードフォルダ直下に .zip ファイルが見つかりませんでした。", MessageType.Info);
+        }
+
+        EditorGUILayout.EndScrollView();
+        EditorGUILayout.EndVertical();
+    }
+
+    private void ExecuteBatchZipExtract()
+    {
+        var targets = zipQueue.Where(z => z.selected).ToList();
+        int successCount = 0;
+
+        try
+        {
+            for (int i = 0; i < targets.Count; i++)
+            {
+                var item = targets[i];
+                EditorUtility.DisplayProgressBar("ZIP一括展開中...", $"{item.zipFileName} ({i + 1}/{targets.Count})", (float)i / targets.Count);
+                if (ExtractSingleZipItem(item))
+                {
+                    successCount++;
+                }
+            }
+        }
+        finally
+        {
+            EditorUtility.ClearProgressBar();
+        }
+
+        ScanDownloadsFolder();
+        LoadOrBuildCatalog(forceRebuild: true);
+        Debug.Log($"[SharedPackageBrowser] {successCount} / {targets.Count} 件のZIP展開とカタログ更新が完了しました。");
+    }
+
+    private bool ExtractSingleZipItem(ZipQueueItem item)
+    {
+        if (!File.Exists(item.zipFullPath)) return false;
+
+        string categoryName = DefaultCategoryFolders[Mathf.Clamp(item.categoryIndex, 0, DefaultCategoryFolders.Length - 1)];
+        string destBase = Path.Combine(rootPath, categoryName);
+
+        string cleanSub = SanitizeRelativeSubPath(item.subFolder);
+        if (!string.IsNullOrEmpty(cleanSub))
+        {
+            destBase = Path.Combine(destBase, cleanSub);
+        }
+
+        string zipFolderName = SanitizeFileName(Path.GetFileNameWithoutExtension(item.zipFileName));
+        string finalDestDir = Path.Combine(destBase, zipFolderName);
+
+        try
+        {
+            Directory.CreateDirectory(finalDestDir);
+            ExtractZipWithJapaneseEncoding(item.zipFullPath, finalDestDir);
+
+            // 中身が同じ名前のフォルダで二重（またはそれ以上）になっていたら1階層ずつ自動で詰める
+            FlattenDuplicateSubFolder(finalDestDir);
+
+            if (deleteZipAfterExtract)
+            {
+                File.Delete(item.zipFullPath);
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError($"[SharedPackageBrowser] ZIP展開エラー ({item.zipFileName}): {ex.Message}");
+            return false;
+        }
+    }
+
+    private void FlattenDuplicateSubFolder(string targetDir)
+    {
+        if (!Directory.Exists(targetDir)) return;
+
+        while (true)
+        {
+            string[] files = Directory.GetFiles(targetDir);
+            string[] subDirs = Directory.GetDirectories(targetDir);
+
+            // 直下にファイルが0個で、サブフォルダが1個だけ存在する場合のみ判定
+            if (files.Length != 0 || subDirs.Length != 1)
+                break;
+
+            string onlySubDir = subDirs[0];
+            string parentName = Path.GetFileName(targetDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            string childName = Path.GetFileName(onlySubDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+
+            // フォルダ名が一致（大文字小文字は区別しない）する場合に1階層詰める
+            if (!string.Equals(parentName, childName, StringComparison.OrdinalIgnoreCase))
+                break;
+
+            // 同名フォルダ（例: A\A）を安全に引き上げるため一時フォルダへリネームしてから中身を移動
+            string tempDir = Path.Combine(targetDir, "__temp_flatten_" + Guid.NewGuid().ToString("N"));
+            Directory.Move(onlySubDir, tempDir);
+
+            foreach (string innerDir in Directory.GetDirectories(tempDir))
+            {
+                string dest = Path.Combine(targetDir, Path.GetFileName(innerDir));
+                if (!Directory.Exists(dest))
+                {
+                    Directory.Move(innerDir, dest);
+                }
+            }
+
+            foreach (string innerFile in Directory.GetFiles(tempDir))
+            {
+                string dest = Path.Combine(targetDir, Path.GetFileName(innerFile));
+                if (!File.Exists(dest))
+                {
+                    File.Move(innerFile, dest);
+                }
+            }
+
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private void ExtractZipWithJapaneseEncoding(string zipPath, string destinationDirectory)
+    {
+        Encoding encoding;
+        try
+        {
+            encoding = Encoding.GetEncoding(932);
+        }
+        catch
+        {
+            encoding = Encoding.UTF8;
+        }
+
+        string fullDestRoot = Path.GetFullPath(destinationDirectory);
+        if (!fullDestRoot.EndsWith(Path.DirectorySeparatorChar.ToString()))
+        {
+            fullDestRoot += Path.DirectorySeparatorChar;
+        }
+
+        using (ZipArchive archive = ZipFile.Open(zipPath, ZipArchiveMode.Read, encoding))
+        {
+            foreach (ZipArchiveEntry entry in archive.Entries)
+            {
+                if (string.IsNullOrEmpty(entry.FullName)) continue;
+
+                string normalizedEntry = entry.FullName.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+                string destPath = Path.GetFullPath(Path.Combine(fullDestRoot, normalizedEntry));
+
+                if (!destPath.StartsWith(fullDestRoot, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\"))
+                {
+                    Directory.CreateDirectory(destPath);
+                }
+                else
+                {
+                    string parentDir = Path.GetDirectoryName(destPath);
+                    if (!string.IsNullOrEmpty(parentDir))
+                    {
+                        Directory.CreateDirectory(parentDir);
+                    }
+                    entry.ExtractToFile(destPath, overwrite: true);
+                }
+            }
+        }
+    }
+
+    private string SanitizeFileName(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return "Extracted";
+        foreach (char c in Path.GetInvalidFileNameChars())
+        {
+            name = name.Replace(c.ToString(), "");
+        }
+        return name.Trim();
+    }
+
+    private string SanitizeRelativeSubPath(string sub)
+    {
+        if (string.IsNullOrWhiteSpace(sub)) return "";
+        var parts = sub.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(SanitizeFileName)
+            .Where(p => !string.IsNullOrEmpty(p) && p != "." && p != "..");
+        return string.Join(Path.DirectorySeparatorChar.ToString(), parts);
+    }
+
+    // =========================================================================
+    // メインのアセットブラウザビュー
+    // =========================================================================
     private void DrawLeftSidebar()
     {
         EditorGUILayout.BeginVertical(EditorStyles.helpBox, GUILayout.Width(sidebarWidth), GUILayout.ExpandHeight(true));
 
-        // サイドバーヘッダー
         EditorGUILayout.BeginHorizontal();
         EditorGUILayout.LabelField("カテゴリ・階層", EditorStyles.boldLabel, GUILayout.MinWidth(60));
         if (GUILayout.Button("全展開", EditorStyles.miniButtonLeft, GUILayout.Width(44)))
@@ -481,7 +874,6 @@ public class SharedPackageBrowser : EditorWindow
             clipping = TextClipping.Clip
         };
 
-        // ルート「すべて表示」
         bool isAllActive = string.IsNullOrEmpty(selectedFolderFilter);
         GUI.backgroundColor = isAllActive ? new Color(0.35f, 0.6f, 0.95f) : Color.white;
         if (GUILayout.Button("📁 すべて表示", leftBtnStyle))
@@ -490,7 +882,6 @@ public class SharedPackageBrowser : EditorWindow
         }
         GUI.backgroundColor = Color.white;
 
-        // 階層ツリー描画
         foreach (string folder in allFolders)
         {
             if (!IsFolderVisibleInTree(folder)) continue;
@@ -530,7 +921,6 @@ public class SharedPackageBrowser : EditorWindow
 
         EditorGUILayout.EndScrollView();
 
-        // サイドバー下部: サブフォルダ作成 & エクスプローラーで開く（共有・整理用）
         EditorGUILayout.BeginVertical(EditorStyles.helpBox);
         string targetDisplay = string.IsNullOrEmpty(selectedFolderFilter) ? "ルート (Assets)" : selectedFolderFilter;
         EditorGUILayout.LabelField($"選択中: {targetDisplay}", EditorStyles.miniLabel);
@@ -554,14 +944,8 @@ public class SharedPackageBrowser : EditorWindow
 
     private void CreateSubFolderInSelected()
     {
-        string trimmed = (newSubFolderName ?? "").Trim();
+        string trimmed = SanitizeFileName(newSubFolderName);
         if (string.IsNullOrEmpty(trimmed) || !Directory.Exists(rootPath)) return;
-
-        foreach (char invalid in Path.GetInvalidFileNameChars())
-        {
-            trimmed = trimmed.Replace(invalid.ToString(), "");
-        }
-        if (string.IsNullOrEmpty(trimmed)) return;
 
         string baseDir = string.IsNullOrEmpty(selectedFolderFilter)
             ? rootPath
@@ -627,7 +1011,7 @@ public class SharedPackageBrowser : EditorWindow
 
         if (filtered.Count == 0)
         {
-            EditorGUILayout.HelpBox("このフォルダにはまだアセットがありません。エクスプローラーで配置後に「カタログ更新」を押してください。", MessageType.Info);
+            EditorGUILayout.HelpBox("このフォルダにはまだアセットがありません。右上の「📥 ダウンロードZIP展開」からZIPを取り込むか、エクスプローラーで配置後に「カタログ更新」を押してください。", MessageType.Info);
         }
         else
         {
@@ -659,7 +1043,6 @@ public class SharedPackageBrowser : EditorWindow
         EditorGUILayout.BeginVertical("box", GUILayout.Width(width), GUILayout.Height(height));
         GUI.backgroundColor = Color.white;
 
-        // 上段: 選択チェック & 拡張子バッジ & 導入済み表示
         EditorGUILayout.BeginHorizontal();
         bool nextSelected = EditorGUILayout.Toggle(isSelected, GUILayout.Width(16));
         if (nextSelected != isSelected)
@@ -680,7 +1063,6 @@ public class SharedPackageBrowser : EditorWindow
         }
         EditorGUILayout.EndHorizontal();
 
-        // 中段: サムネイルエリア
         float thumbSize = width - 16f;
         Rect thumbRect = GUILayoutUtility.GetRect(thumbSize, thumbSize - 18f, GUILayout.ExpandWidth(false));
         EditorGUI.DrawRect(thumbRect, new Color(0.16f, 0.16f, 0.18f));

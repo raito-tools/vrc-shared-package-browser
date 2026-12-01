@@ -1,7 +1,7 @@
 {
   "name": "com.local.packagebrowser",
   "displayName": "Shared Package Browser",
-  "version": "1.3.0",
+  "version": "1.4.1",
   "unity": "2022.3",
   "description": "D:\\VRC Unity\\_Plugins\\Assets 内の .unitypackage を検索し、確認ダイアログなしでプロジェクトへコピー導入するエディタ拡張",
   "author": {
