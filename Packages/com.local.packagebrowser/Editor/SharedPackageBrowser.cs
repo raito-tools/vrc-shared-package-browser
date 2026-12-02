@@ -1177,7 +1177,7 @@ public class SharedPackageBrowser : EditorWindow
 
         // 左ツリーの空白スペース右クリックでミニメニュー表示
         Event e = Event.current;
-        if ((e.type == EventType.ContextClick || (e.type == EventType.MouseDown && e.button == 1)) && sidebarRect.Contains(e.mousePosition))
+        if (e.type == EventType.ContextClick && sidebarRect.Contains(e.mousePosition))
         {
             PopupWindow.Show(new Rect(e.mousePosition, Vector2.zero), new HierarchyEmptyPopup(this));
             e.Use();
@@ -1339,7 +1339,7 @@ public class SharedPackageBrowser : EditorWindow
                 e.Use();
                 Repaint();
             }
-            else if (!isAllRow && (e.type == EventType.ContextClick || (e.type == EventType.MouseDown && e.button == 1)))
+            else if (!isAllRow && e.type == EventType.ContextClick)
             {
                 // 右クリック時は選択中の表示ビューを勝手に変えず、対象フォルダのミニ操作カードのみを開く
                 PopupWindow.Show(new Rect(e.mousePosition, Vector2.zero), new FolderActionPopup(this, folderRelPath));
@@ -1615,7 +1615,7 @@ public class SharedPackageBrowser : EditorWindow
 
         // 右一覧の空白スペース右クリックでミニメニュー表示
         Event e = Event.current;
-        if ((e.type == EventType.ContextClick || (e.type == EventType.MouseDown && e.button == 1)) && rightAreaRect.Contains(e.mousePosition))
+        if (e.type == EventType.ContextClick && rightAreaRect.Contains(e.mousePosition))
         {
             PopupWindow.Show(new Rect(e.mousePosition, Vector2.zero), new GridEmptyPopup(this, selectedFolderFilter));
             e.Use();
@@ -1749,7 +1749,7 @@ public class SharedPackageBrowser : EditorWindow
                 Repaint();
             }
             // 右クリックでミニ操作カードを表示
-            else if (e.type == EventType.ContextClick || (e.type == EventType.MouseDown && e.button == 1))
+            else if (e.type == EventType.ContextClick)
             {
                 List<AssetEntry> targets;
                 if (selectedPaths.Contains(entry.relativePath) && selectedPaths.Count > 1)
