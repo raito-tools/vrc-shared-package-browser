@@ -105,7 +105,7 @@ public class SharedPackageBrowser : EditorWindow
     public static void ShowWindow()
     {
         var win = GetWindow<SharedPackageBrowser>("Shared Asset Browser");
-        win.minSize = new Vector2(860, 520);
+        win.minSize = new Vector2(460, 360);
         win.wantsMouseMove = true;
     }
 
@@ -393,8 +393,8 @@ public class SharedPackageBrowser : EditorWindow
             return;
         }
 
-        float maxSidebar = Mathf.Max(180f, position.width - 320f);
-        sidebarWidth = Mathf.Clamp(sidebarWidth, 165f, maxSidebar);
+        float maxSidebar = Mathf.Max(130f, Mathf.Min(position.width * 0.45f, position.width - 230f));
+        sidebarWidth = Mathf.Clamp(sidebarWidth, 130f, maxSidebar);
 
         EditorGUILayout.BeginHorizontal();
         DrawLeftSidebar();
@@ -504,7 +504,7 @@ public class SharedPackageBrowser : EditorWindow
         }
         else if (e.type == EventType.MouseDrag && isResizingSidebar)
         {
-            sidebarWidth = Mathf.Clamp(e.mousePosition.x - 4f, 165f, maxSidebar);
+            sidebarWidth = Mathf.Clamp(e.mousePosition.x - 4f, 130f, maxSidebar);
             EditorPrefs.SetFloat(PrefKeySidebarWidth, sidebarWidth);
             e.Use();
             Repaint();
@@ -564,11 +564,11 @@ public class SharedPackageBrowser : EditorWindow
         }
 
         EditorGUILayout.BeginHorizontal();
-        selectedCategoryTab = GUILayout.Toolbar(selectedCategoryTab, CategoryTabs, GUILayout.Width(450));
+        selectedCategoryTab = GUILayout.Toolbar(selectedCategoryTab, CategoryTabs, GUILayout.MinWidth(240f), GUILayout.MaxWidth(450f), GUILayout.ExpandWidth(true));
 
         GUILayout.Space(8);
         EditorGUILayout.LabelField("検索:", GUILayout.Width(34));
-        searchQuery = EditorGUILayout.TextField(searchQuery);
+        searchQuery = EditorGUILayout.TextField(searchQuery, GUILayout.MinWidth(50f));
         if (GUILayout.Button("×", GUILayout.Width(24)))
         {
             searchQuery = "";
@@ -577,7 +577,7 @@ public class SharedPackageBrowser : EditorWindow
 
         GUILayout.Space(8);
         EditorGUILayout.LabelField("サイズ:", GUILayout.Width(42));
-        float newWidth = GUILayout.HorizontalSlider(cardWidth, 130f, 250f, GUILayout.Width(80));
+        float newWidth = GUILayout.HorizontalSlider(cardWidth, 110f, 280f, GUILayout.Width(80));
         if (!Mathf.Approximately(newWidth, cardWidth))
         {
             cardWidth = newWidth;
@@ -1595,16 +1595,22 @@ public class SharedPackageBrowser : EditorWindow
         }
         else
         {
-            float viewWidth = Mathf.Max(280f, position.width - sidebarWidth - 36f);
-            int columns = Mathf.Max(1, Mathf.FloorToInt(viewWidth / (cardWidth + 10f)));
-            float cardHeight = cardWidth + 68f;
+            float spacing = 6f;
+            float scrollbarMargin = 18f;
+            float availableWidth = Mathf.Max(120f, position.width - sidebarWidth - 22f - scrollbarMargin);
+            int columns = Mathf.Max(1, Mathf.FloorToInt((availableWidth + spacing) / (cardWidth + spacing)));
+            float actualCardWidth = Mathf.Floor((availableWidth - spacing * (columns - 1)) / columns);
+            float thumbWidth = Mathf.Max(48f, actualCardWidth - 14f);
+            float thumbHeight = Mathf.Max(48f, thumbWidth * 0.85f);
+            float actualCardHeight = thumbHeight + 82f;
 
             for (int i = 0; i < filtered.Count; i += columns)
             {
                 EditorGUILayout.BeginHorizontal();
                 for (int c = 0; c < columns && (i + c) < filtered.Count; c++)
                 {
-                    DrawAssetCard(filtered[i + c], filtered, cardWidth, cardHeight);
+                    if (c > 0) GUILayout.Space(spacing);
+                    DrawAssetCard(filtered[i + c], filtered, actualCardWidth, actualCardHeight, thumbWidth, thumbHeight);
                 }
                 EditorGUILayout.EndHorizontal();
             }
@@ -1622,13 +1628,18 @@ public class SharedPackageBrowser : EditorWindow
         }
     }
 
-    private void DrawAssetCard(AssetEntry entry, List<AssetEntry> visibleList, float width, float height)
+    private void DrawAssetCard(AssetEntry entry, List<AssetEntry> visibleList, float width, float height, float thumbWidth, float thumbHeight)
     {
         bool isSelected = selectedPaths.Contains(entry.relativePath);
         bool isImported = IsAlreadyImported(entry);
 
+        var cardBoxStyle = new GUIStyle("box")
+        {
+            margin = new RectOffset(0, 0, 3, 3)
+        };
+
         GUI.backgroundColor = isSelected ? new Color(0.35f, 0.65f, 1f) : new Color(0.88f, 0.88f, 0.88f);
-        Rect cardRect = EditorGUILayout.BeginVertical("box", GUILayout.Width(width), GUILayout.Height(height));
+        Rect cardRect = EditorGUILayout.BeginVertical(cardBoxStyle, GUILayout.Width(width), GUILayout.Height(height));
         GUI.backgroundColor = Color.white;
 
         EditorGUILayout.BeginHorizontal();
@@ -1641,7 +1652,7 @@ public class SharedPackageBrowser : EditorWindow
         }
 
         GUI.contentColor = GetBadgeColor(entry.extension);
-        EditorGUILayout.LabelField(GetShortBadgeLabel(entry.extension), EditorStyles.boldLabel, GUILayout.Width(width - 68f));
+        EditorGUILayout.LabelField(GetShortBadgeLabel(entry.extension), EditorStyles.boldLabel, GUILayout.MinWidth(28f), GUILayout.ExpandWidth(true));
         GUI.contentColor = Color.white;
 
         if (isImported)
@@ -1652,8 +1663,7 @@ public class SharedPackageBrowser : EditorWindow
         }
         EditorGUILayout.EndHorizontal();
 
-        float thumbSize = width - 16f;
-        Rect thumbRect = GUILayoutUtility.GetRect(thumbSize, thumbSize - 18f, GUILayout.ExpandWidth(false));
+        Rect thumbRect = GUILayoutUtility.GetRect(thumbWidth, thumbHeight, GUILayout.Width(thumbWidth), GUILayout.Height(thumbHeight));
         EditorGUI.DrawRect(thumbRect, new Color(0.16f, 0.16f, 0.18f));
 
         Texture2D thumb = GetThumbnail(entry);
@@ -1666,7 +1676,7 @@ public class SharedPackageBrowser : EditorWindow
             var centerStyle = new GUIStyle(EditorStyles.boldLabel)
             {
                 alignment = TextAnchor.MiddleCenter,
-                fontSize = 14
+                fontSize = Mathf.Clamp(Mathf.RoundToInt(thumbWidth * 0.11f), 11, 18)
             };
             GUI.contentColor = GetBadgeColor(entry.extension);
             GUI.Label(thumbRect, GetShortBadgeLabel(entry.extension), centerStyle);
@@ -1684,10 +1694,11 @@ public class SharedPackageBrowser : EditorWindow
         else
         {
             var nameStyle = new GUIStyle(EditorStyles.label) { clipping = TextClipping.Clip };
-            EditorGUILayout.LabelField(new GUIContent(entry.fileName, entry.relativePath), nameStyle);
+            EditorGUILayout.LabelField(new GUIContent(entry.fileName, entry.relativePath), nameStyle, GUILayout.MaxWidth(thumbWidth));
         }
 
-        EditorGUILayout.LabelField($"{entry.folderPath} ({FormatSize(entry.fileSize)})", EditorStyles.miniLabel);
+        var miniInfoStyle = new GUIStyle(EditorStyles.miniLabel) { clipping = TextClipping.Clip };
+        EditorGUILayout.LabelField(new GUIContent($"{entry.folderPath} ({FormatSize(entry.fileSize)})", entry.folderPath), miniInfoStyle, GUILayout.MaxWidth(thumbWidth));
 
         if (GUILayout.Button("コピー導入", GUILayout.Height(20)))
         {
