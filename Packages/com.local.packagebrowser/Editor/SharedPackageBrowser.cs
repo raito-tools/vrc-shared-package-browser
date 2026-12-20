@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using UnityEditor;
 using UnityEngine;
@@ -16,7 +17,12 @@ public class SharedPackageBrowser : EditorWindow
     private const string PrefKeyCardWidth = "SharedPackageBrowser_CardWidth";
     private const string PrefKeySidebarWidth = "SharedPackageBrowser_SidebarWidth";
     private const string CatalogFileName = "_catalog.json";
+    private const string ThumbCacheFolderName = "_thumbcache";
+    private const string TempExtractPrefix = "_temp_extract_";
     private const string ImportDestRoot = "Assets/_SharedImported";
+    private const int ThumbMaxResolution = 256;
+    private const int MaxThumbLoadsPerFrame = 3;
+    private const double MaxThumbLoadMsPerFrame = 6.0;
 
     public static readonly string[] DefaultCategoryFolders =
     {
@@ -46,6 +52,7 @@ public class SharedPackageBrowser : EditorWindow
     {
         public string updatedAt;
         public List<AssetEntry> entries = new List<AssetEntry>();
+        public List<string> folders = new List<string>();
     }
 
     private class ZipQueueItem
@@ -57,6 +64,8 @@ public class SharedPackageBrowser : EditorWindow
         public bool selected;
         public int categoryIndex;
         public string subFolder;
+        public int targetMode; // 0: 個別フォルダ(ZIP名), 1: 親フォルダ直下, 2: 他ZIPと同じフォルダ
+        public string sameAsZipFullPath = "";
     }
 
     private string rootPath = "";
@@ -99,7 +108,26 @@ public class SharedPackageBrowser : EditorWindow
 
     private HashSet<string> selectedPaths = new HashSet<string>();
     private HashSet<string> importedHistory = new HashSet<string>();
+    private HashSet<string> importedRelPathCache = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, Texture2D> thumbnailCache = new Dictionary<string, Texture2D>();
+
+    // 高速化用キャッシュ・仮想化ステート
+    private int catalogRevision = 0;
+    private int cachedFilterRevision = -1;
+    private string cachedFilterFolder = null;
+    private string cachedFilterQuery = null;
+    private int cachedFilterCategory = -1;
+    private List<AssetEntry> cachedFilteredEntries = new List<AssetEntry>();
+
+    private string hoveredTreeFolder = null;
+    private string nextHoveredTreeFolder = null;
+    private float rightScrollViewHeight = 420f;
+    private int cachedFirstVisibleRow = 0;
+    private int cachedLastVisibleRow = -1;
+    private int thumbLoadsThisFrame = 0;
+    private double thumbLoadMsThisFrame = 0;
+    private bool hasPendingThumbnails = false;
+    private bool repaintScheduledForThumbs = false;
 
     [MenuItem("Tools/Shared Package Browser")]
     public static void ShowWindow()
@@ -119,6 +147,7 @@ public class SharedPackageBrowser : EditorWindow
         sidebarWidth = EditorPrefs.GetFloat(PrefKeySidebarWidth, 240f);
 
         EnsureDefaultCategoryFolders();
+        RefreshImportedCache();
         LoadOrBuildCatalog(forceRebuild: false);
     }
 
@@ -143,6 +172,15 @@ public class SharedPackageBrowser : EditorWindow
         }
     }
 
+    private bool IsIgnoredInternalPath(string relPath)
+    {
+        if (string.IsNullOrEmpty(relPath)) return false;
+        string normalized = relPath.Replace('\\', '/').TrimStart('/');
+        return normalized.Equals(ThumbCacheFolderName, StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith(ThumbCacheFolderName + "/", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith(TempExtractPrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
     private void LoadOrBuildCatalog(bool forceRebuild)
     {
         selectedPaths.Clear();
@@ -152,6 +190,7 @@ public class SharedPackageBrowser : EditorWindow
         if (string.IsNullOrEmpty(rootPath) || !Directory.Exists(rootPath))
         {
             catalog = new CatalogData();
+            catalogRevision++;
             allFolders.Clear();
             foldersWithChildren.Clear();
             expandedFolders.Clear();
@@ -167,7 +206,13 @@ public class SharedPackageBrowser : EditorWindow
             {
                 string json = File.ReadAllText(catalogPath);
                 catalog = JsonUtility.FromJson<CatalogData>(json) ?? new CatalogData();
-                RebuildFolderTreeFromDiskAndCatalog(resetExpanded: true);
+                catalogRevision++;
+                bool hasSavedFolders = catalog.folders != null && catalog.folders.Count > 0;
+                RebuildFolderTreeFromDiskAndCatalog(resetExpanded: true, scanDisk: !hasSavedFolders);
+                if (!hasSavedFolders)
+                {
+                    SaveCatalogJson();
+                }
                 return;
             }
             catch
@@ -182,6 +227,7 @@ public class SharedPackageBrowser : EditorWindow
     public void BuildAndSaveCatalog(bool preserveExpandedState = false)
     {
         EnsureDefaultCategoryFolders();
+        RefreshImportedCache();
 
         var newCatalog = new CatalogData
         {
@@ -190,6 +236,7 @@ public class SharedPackageBrowser : EditorWindow
 
         var files = Directory.GetFiles(rootPath, "*.*", SearchOption.AllDirectories)
             .Where(f => !Path.GetFileName(f).Equals(CatalogFileName, StringComparison.OrdinalIgnoreCase))
+            .Where(f => !IsIgnoredInternalPath(f.Substring(rootPath.Length).TrimStart('\\', '/')))
             .Where(f => SupportedExtensions.Contains(Path.GetExtension(f)))
             .OrderBy(f => f)
             .ToList();
@@ -251,10 +298,18 @@ public class SharedPackageBrowser : EditorWindow
         }
 
         catalog = newCatalog;
-        RebuildFolderTreeFromDiskAndCatalog(resetExpanded: !preserveExpandedState);
+        catalogRevision++;
+        RebuildFolderTreeFromDiskAndCatalog(resetExpanded: !preserveExpandedState, scanDisk: true);
+        SaveCatalogJson();
+    }
 
+    private void SaveCatalogJson()
+    {
+        catalogRevision++;
+        if (string.IsNullOrEmpty(rootPath) || !Directory.Exists(rootPath)) return;
         try
         {
+            catalog.folders = allFolders.ToList();
             File.WriteAllText(GetCatalogPath(), JsonUtility.ToJson(catalog, true));
         }
         catch (Exception ex)
@@ -263,26 +318,36 @@ public class SharedPackageBrowser : EditorWindow
         }
     }
 
-    private void RebuildFolderTreeFromDiskAndCatalog(bool resetExpanded)
+    private void RebuildFolderTreeFromDiskAndCatalog(bool resetExpanded, bool scanDisk = true)
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foldersWithChildren.Clear();
 
-        if (Directory.Exists(rootPath))
+        if (scanDisk && Directory.Exists(rootPath))
         {
             foreach (string fullDir in Directory.GetDirectories(rootPath, "*", SearchOption.AllDirectories))
             {
                 string relDir = fullDir.Substring(rootPath.Length).TrimStart('\\', '/').Replace('\\', '/');
-                if (!string.IsNullOrEmpty(relDir))
+                if (!string.IsNullOrEmpty(relDir) && !IsIgnoredInternalPath(relDir))
                 {
                     AddFolderPathToTreeSet(relDir, set);
+                }
+            }
+        }
+        else if (catalog.folders != null)
+        {
+            foreach (string folder in catalog.folders)
+            {
+                if (!string.IsNullOrEmpty(folder) && !IsIgnoredInternalPath(folder))
+                {
+                    AddFolderPathToTreeSet(folder, set);
                 }
             }
         }
 
         foreach (var e in catalog.entries)
         {
-            if (!string.IsNullOrEmpty(e.folderPath))
+            if (!string.IsNullOrEmpty(e.folderPath) && !IsIgnoredInternalPath(e.folderPath))
             {
                 AddFolderPathToTreeSet(e.folderPath, set);
             }
@@ -299,6 +364,8 @@ public class SharedPackageBrowser : EditorWindow
         })
         .ThenBy(f => f, StringComparer.OrdinalIgnoreCase)
         .ToList();
+
+        catalog.folders = allFolders.ToList();
 
         if (!string.IsNullOrEmpty(selectedFolderFilter) && !set.Contains(selectedFolderFilter))
         {
@@ -342,10 +409,62 @@ public class SharedPackageBrowser : EditorWindow
         thumbnailCache.Clear();
     }
 
+    private string GetThumbCacheFilePath(string thumbRelPath)
+    {
+        string cacheDir = Path.Combine(rootPath, ThumbCacheFolderName);
+        using (var sha = SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(thumbRelPath.ToLowerInvariant()));
+            var sb = new StringBuilder(32);
+            for (int i = 0; i < 16; i++)
+            {
+                sb.Append(hash[i].ToString("x2"));
+            }
+            return Path.Combine(cacheDir, sb.ToString() + ".png");
+        }
+    }
+
+    private Texture2D ResizeTextureToMax(Texture2D source, int maxSize)
+    {
+        int w = source.width;
+        int h = source.height;
+        if (w <= maxSize && h <= maxSize) return source;
+
+        float scale = Mathf.Min((float)maxSize / w, (float)maxSize / h);
+        int newW = Mathf.Max(2, Mathf.RoundToInt(w * scale));
+        int newH = Mathf.Max(2, Mathf.RoundToInt(h * scale));
+
+        source.filterMode = FilterMode.Bilinear;
+        RenderTexture rt = RenderTexture.GetTemporary(newW, newH, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+        RenderTexture prev = RenderTexture.active;
+        try
+        {
+            RenderTexture.active = rt;
+            GL.Clear(true, true, Color.clear);
+            Graphics.Blit(source, rt);
+            var resized = new Texture2D(newW, newH, TextureFormat.RGBA32, false);
+            resized.ReadPixels(new Rect(0, 0, newW, newH), 0, 0);
+            resized.Apply(false, false);
+            return resized;
+        }
+        finally
+        {
+            RenderTexture.active = prev;
+            RenderTexture.ReleaseTemporary(rt);
+        }
+    }
+
     private Texture2D GetThumbnail(AssetEntry entry)
     {
         if (string.IsNullOrEmpty(entry.thumbnailRelativePath)) return null;
         if (thumbnailCache.TryGetValue(entry.thumbnailRelativePath, out var cached)) return cached;
+
+        // 1フレームあたりのサムネ読み込み上限（起動直後のフリーズを防止）
+        if (thumbLoadsThisFrame >= MaxThumbLoadsPerFrame || thumbLoadMsThisFrame >= MaxThumbLoadMsPerFrame)
+        {
+            hasPendingThumbnails = true;
+            return null;
+        }
 
         string fullThumbPath = Path.Combine(rootPath, entry.thumbnailRelativePath);
         if (!File.Exists(fullThumbPath))
@@ -354,18 +473,57 @@ public class SharedPackageBrowser : EditorWindow
             return null;
         }
 
+        var sw = Stopwatch.StartNew();
         try
         {
+            string cacheFile = GetThumbCacheFilePath(entry.thumbnailRelativePath);
+            if (File.Exists(cacheFile) && File.GetLastWriteTimeUtc(cacheFile) >= File.GetLastWriteTimeUtc(fullThumbPath))
+            {
+                byte[] cachedBytes = File.ReadAllBytes(cacheFile);
+                var cachedTex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                if (cachedTex.LoadImage(cachedBytes))
+                {
+                    thumbnailCache[entry.thumbnailRelativePath] = cachedTex;
+                    return cachedTex;
+                }
+                DestroyImmediate(cachedTex);
+            }
+
             byte[] bytes = File.ReadAllBytes(fullThumbPath);
             var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
             if (tex.LoadImage(bytes))
             {
-                thumbnailCache[entry.thumbnailRelativePath] = tex;
-                return tex;
+                Texture2D finalTex = ResizeTextureToMax(tex, ThumbMaxResolution);
+                if (finalTex != tex)
+                {
+                    DestroyImmediate(tex);
+                }
+
+                // 縮小サムネイルを _thumbcache に保存して次回以降の起動を高速化
+                try
+                {
+                    string cacheDir = Path.GetDirectoryName(cacheFile);
+                    if (!string.IsNullOrEmpty(cacheDir) && !Directory.Exists(cacheDir))
+                    {
+                        var dirInfo = Directory.CreateDirectory(cacheDir);
+                        dirInfo.Attributes |= FileAttributes.Hidden;
+                    }
+                    File.WriteAllBytes(cacheFile, finalTex.EncodeToPNG());
+                }
+                catch { }
+
+                thumbnailCache[entry.thumbnailRelativePath] = finalTex;
+                return finalTex;
             }
             DestroyImmediate(tex);
         }
         catch { }
+        finally
+        {
+            sw.Stop();
+            thumbLoadsThisFrame++;
+            thumbLoadMsThisFrame += sw.Elapsed.TotalMilliseconds;
+        }
 
         thumbnailCache[entry.thumbnailRelativePath] = null;
         return null;
@@ -373,9 +531,15 @@ public class SharedPackageBrowser : EditorWindow
 
     private void OnGUI()
     {
+        if (Event.current.type == EventType.Layout)
+        {
+            thumbLoadsThisFrame = 0;
+            thumbLoadMsThisFrame = 0;
+            hasPendingThumbnails = false;
+        }
         if (Event.current.type == EventType.MouseMove)
         {
-            Repaint();
+            nextHoveredTreeFolder = null;
         }
 
         HandleGlobalDragAndShortcuts();
@@ -401,6 +565,24 @@ public class SharedPackageBrowser : EditorWindow
         DrawVerticalSplitter(maxSidebar);
         DrawRightGridArea();
         EditorGUILayout.EndHorizontal();
+
+        // ツリーのホバー変化時のみ再描画（グリッド上のマウス移動での過剰再描画を防止）
+        if (Event.current.type == EventType.MouseMove && nextHoveredTreeFolder != hoveredTreeFolder)
+        {
+            hoveredTreeFolder = nextHoveredTreeFolder;
+            Repaint();
+        }
+
+        // 未読み込みのサムネイルがある場合は次フレームで段階ロードを継続
+        if (Event.current.type == EventType.Repaint && hasPendingThumbnails && !repaintScheduledForThumbs)
+        {
+            repaintScheduledForThumbs = true;
+            EditorApplication.delayCall += () =>
+            {
+                repaintScheduledForThumbs = false;
+                if (this != null) Repaint();
+            };
+        }
     }
 
     private void HandleGlobalDragAndShortcuts()
@@ -780,14 +962,14 @@ public class SharedPackageBrowser : EditorWindow
 
         EditorGUILayout.BeginHorizontal();
         EditorGUILayout.LabelField("ZIP検索:", GUILayout.Width(54));
-        zipSearchQuery = EditorGUILayout.TextField(zipSearchQuery, GUILayout.Width(220));
+        zipSearchQuery = EditorGUILayout.TextField(zipSearchQuery, GUILayout.Width(200));
         if (GUILayout.Button("×", GUILayout.Width(24)))
         {
             zipSearchQuery = "";
             GUI.FocusControl(null);
         }
 
-        GUILayout.Space(12);
+        GUILayout.Space(10);
         deleteZipAfterExtract = EditorGUILayout.ToggleLeft("展開後に元のZIPを削除する", deleteZipAfterExtract, GUILayout.Width(185));
 
         GUILayout.FlexibleSpace();
@@ -804,17 +986,84 @@ public class SharedPackageBrowser : EditorWindow
         EditorGUILayout.Space(4);
 
         int selectedCount = zipQueue.Count(z => z.selected);
+        EditorGUILayout.BeginHorizontal();
         GUI.backgroundColor = selectedCount > 0 ? new Color(0.35f, 0.8f, 0.5f) : Color.white;
         GUI.enabled = selectedCount > 0;
-        if (GUILayout.Button($"選択した {selectedCount} 個のZIPを指定カテゴリへ展開 ＆ カタログ更新", GUILayout.Height(30)))
+        if (GUILayout.Button($"選択した {selectedCount} 個のZIPを指定先へ展開 ＆ カタログ更新", GUILayout.Height(30), GUILayout.ExpandWidth(true)))
         {
             ExecuteBatchZipExtract();
         }
-        GUI.enabled = true;
         GUI.backgroundColor = Color.white;
 
+        GUI.enabled = selectedCount >= 2;
+        if (GUILayout.Button(new GUIContent("選択ZIPを先頭と同じフォルダにまとめる", "チェックを入れた複数のZIPの展開先を、チェック済み先頭ZIPと同じフォルダに統一します"), GUILayout.Height(30), GUILayout.Width(245)))
+        {
+            var checkedItems = zipQueue.Where(z => z.selected).ToList();
+            if (checkedItems.Count >= 2)
+            {
+                var anchor = checkedItems[0];
+                if (anchor.targetMode == 2)
+                {
+                    anchor.targetMode = 0;
+                    anchor.sameAsZipFullPath = "";
+                }
+                for (int i = 1; i < checkedItems.Count; i++)
+                {
+                    checkedItems[i].targetMode = 2;
+                    checkedItems[i].sameAsZipFullPath = anchor.zipFullPath;
+                }
+            }
+        }
+
+        GUI.enabled = zipQueue.Count > 0;
+        if (GUILayout.Button("展開先リセット", GUILayout.Height(30), GUILayout.Width(105)))
+        {
+            var resetTargets = selectedCount > 0 ? zipQueue.Where(z => z.selected) : zipQueue;
+            foreach (var z in resetTargets)
+            {
+                z.targetMode = 0;
+                z.sameAsZipFullPath = "";
+            }
+        }
+
+        if (!string.IsNullOrEmpty(selectedFolderFilter))
+        {
+            GUI.enabled = selectedCount > 0;
+            if (GUILayout.Button(new GUIContent($"選択中フォルダを反映", $"選択中のZIPの展開先を「{selectedFolderFilter}」に設定します"), GUILayout.Height(30), GUILayout.Width(135)))
+            {
+                string[] parts = selectedFolderFilter.Replace('\\', '/').Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                int catIdx = 0;
+                string sub = "";
+                if (parts.Length > 0)
+                {
+                    int foundCat = Array.FindIndex(DefaultCategoryFolders, c => c.Equals(parts[0], StringComparison.OrdinalIgnoreCase));
+                    if (foundCat >= 0)
+                    {
+                        catIdx = foundCat;
+                        sub = parts.Length > 1 ? string.Join("/", parts.Skip(1)) : "";
+                    }
+                    else
+                    {
+                        sub = selectedFolderFilter;
+                    }
+                }
+                foreach (var z in zipQueue.Where(item => item.selected))
+                {
+                    z.categoryIndex = catIdx;
+                    z.subFolder = sub;
+                    if (z.targetMode == 2)
+                    {
+                        z.targetMode = 0;
+                        z.sameAsZipFullPath = "";
+                    }
+                }
+            }
+        }
+        GUI.enabled = true;
+        EditorGUILayout.EndHorizontal();
+
         EditorGUILayout.Space(4);
-        EditorGUILayout.LabelField("展開先ルール: <共通フォルダ> \\ <カテゴリ> \\ (任意サブフォルダ) \\ <ZIP名フォルダ> \\ に解凍（同名二重フォルダは自動で1階層詰めます）", EditorStyles.miniLabel);
+        EditorGUILayout.LabelField("展開先ルール: 通常は <カテゴリ>\\(任意サブフォルダ)\\<ZIP名> に展開（二重フォルダは自動解消）。「展開先モード」で親フォルダ直下や他ZIPと同じフォルダを指定できます。", EditorStyles.miniLabel);
 
         if (!Directory.Exists(downloadsPath))
         {
@@ -826,10 +1075,11 @@ public class SharedPackageBrowser : EditorWindow
         EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
         GUILayout.Label("選択", GUILayout.Width(36));
         GUILayout.Label("ZIPファイル名", GUILayout.ExpandWidth(true));
-        GUILayout.Label("サイズ", GUILayout.Width(65));
-        GUILayout.Label("展開先カテゴリ", GUILayout.Width(115));
-        GUILayout.Label("サブフォルダ(任意: Sio等)", GUILayout.Width(165));
-        GUILayout.Label("単体実行", GUILayout.Width(74));
+        GUILayout.Label("サイズ", GUILayout.Width(62));
+        GUILayout.Label("展開先モード (他ZIPと同梱)", GUILayout.Width(175));
+        GUILayout.Label("展開先カテゴリ", GUILayout.Width(105));
+        GUILayout.Label("サブフォルダ(任意: Sio等)", GUILayout.Width(145));
+        GUILayout.Label("単体実行", GUILayout.Width(76));
         EditorGUILayout.EndHorizontal();
 
         zipScrollPos = EditorGUILayout.BeginScrollView(zipScrollPos);
@@ -846,10 +1096,84 @@ public class SharedPackageBrowser : EditorWindow
 
             item.selected = EditorGUILayout.Toggle(item.selected, GUILayout.Width(28));
             EditorGUILayout.LabelField(new GUIContent(item.zipFileName, $"{item.zipFileName}\n更新日時: {item.lastWriteTime:yyyy-MM-dd HH:mm}"), GUILayout.ExpandWidth(true));
-            EditorGUILayout.LabelField(FormatSize(item.fileSize), EditorStyles.miniLabel, GUILayout.Width(65));
+            EditorGUILayout.LabelField(FormatSize(item.fileSize), EditorStyles.miniLabel, GUILayout.Width(62));
 
-            item.categoryIndex = EditorGUILayout.Popup(item.categoryIndex, DefaultCategoryFolders, GUILayout.Width(110));
-            item.subFolder = EditorGUILayout.TextField(item.subFolder, GUILayout.Width(160));
+            // 展開先モード（個別フォルダ / 親フォルダ直下 / 他ZIPと同じフォルダ）
+            var otherCandidates = zipQueue
+                .Where(other => !string.Equals(other.zipFullPath, item.zipFullPath, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(other => other.selected)
+                .ThenBy(other => other.zipFileName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var modeLabels = new List<string> { "個別フォルダ (ZIP名)", "親フォルダ直下" };
+            var candidatePaths = new List<string>();
+            foreach (var cand in otherCandidates)
+            {
+                string candName = Path.GetFileNameWithoutExtension(cand.zipFileName);
+                modeLabels.Add("↳ " + candName);
+                candidatePaths.Add(cand.zipFullPath);
+            }
+
+            int currentPopupIndex = 0;
+            if (item.targetMode == 1)
+            {
+                currentPopupIndex = 1;
+            }
+            else if (item.targetMode == 2 && !string.IsNullOrEmpty(item.sameAsZipFullPath))
+            {
+                int foundCand = candidatePaths.FindIndex(p => string.Equals(p, item.sameAsZipFullPath, StringComparison.OrdinalIgnoreCase));
+                if (foundCand >= 0)
+                {
+                    currentPopupIndex = 2 + foundCand;
+                }
+                else
+                {
+                    item.targetMode = 0;
+                    item.sameAsZipFullPath = "";
+                }
+            }
+
+            int newPopupIndex = EditorGUILayout.Popup(currentPopupIndex, modeLabels.ToArray(), GUILayout.Width(170));
+            if (newPopupIndex != currentPopupIndex)
+            {
+                if (newPopupIndex == 0)
+                {
+                    item.targetMode = 0;
+                    item.sameAsZipFullPath = "";
+                }
+                else if (newPopupIndex == 1)
+                {
+                    item.targetMode = 1;
+                    item.sameAsZipFullPath = "";
+                }
+                else
+                {
+                    item.targetMode = 2;
+                    item.sameAsZipFullPath = candidatePaths[newPopupIndex - 2];
+                }
+            }
+
+            if (item.targetMode == 2)
+            {
+                var targetItem = ResolveZipTargetItem(item);
+                string resolvedCat = DefaultCategoryFolders[Mathf.Clamp(targetItem.categoryIndex, 0, DefaultCategoryFolders.Length - 1)];
+                string resolvedFolderLabel = targetItem.targetMode == 1
+                    ? "(親直下)"
+                    : Path.GetFileNameWithoutExtension(targetItem.zipFileName);
+                string previewSub = string.IsNullOrEmpty(targetItem.subFolder)
+                    ? resolvedFolderLabel
+                    : targetItem.subFolder + "/" + resolvedFolderLabel;
+
+                EditorGUI.BeginDisabledGroup(true);
+                EditorGUILayout.Popup(targetItem.categoryIndex, DefaultCategoryFolders, GUILayout.Width(100));
+                EditorGUILayout.TextField("→ " + previewSub, GUILayout.Width(140));
+                EditorGUI.EndDisabledGroup();
+            }
+            else
+            {
+                item.categoryIndex = EditorGUILayout.Popup(item.categoryIndex, DefaultCategoryFolders, GUILayout.Width(100));
+                item.subFolder = EditorGUILayout.TextField(item.subFolder, GUILayout.Width(140));
+            }
 
             if (GUILayout.Button("これだけ展開", GUILayout.Width(76)))
             {
@@ -904,27 +1228,127 @@ public class SharedPackageBrowser : EditorWindow
         Debug.Log($"[SharedPackageBrowser] {successCount} / {targets.Count} 件のZIP展開とカタログ更新が完了しました。");
     }
 
-    private bool ExtractSingleZipItem(ZipQueueItem item)
+    private ZipQueueItem ResolveZipTargetItem(ZipQueueItem item)
     {
-        if (!File.Exists(item.zipFullPath)) return false;
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        ZipQueueItem current = item;
 
-        string categoryName = DefaultCategoryFolders[Mathf.Clamp(item.categoryIndex, 0, DefaultCategoryFolders.Length - 1)];
+        while (current != null && current.targetMode == 2 && !string.IsNullOrEmpty(current.sameAsZipFullPath))
+        {
+            if (!visited.Add(current.zipFullPath ?? ""))
+                break;
+
+            var next = zipQueue.FirstOrDefault(z => string.Equals(z.zipFullPath, current.sameAsZipFullPath, StringComparison.OrdinalIgnoreCase));
+            if (next == null)
+                break;
+
+            current = next;
+        }
+
+        return current ?? item;
+    }
+
+    private string ResolveZipDestination(ZipQueueItem item)
+    {
+        ZipQueueItem target = ResolveZipTargetItem(item);
+        string categoryName = DefaultCategoryFolders[Mathf.Clamp(target.categoryIndex, 0, DefaultCategoryFolders.Length - 1)];
         string destBase = Path.Combine(rootPath, categoryName);
 
-        string cleanSub = SanitizeRelativeSubPath(item.subFolder);
+        string cleanSub = SanitizeRelativeSubPath(target.subFolder);
         if (!string.IsNullOrEmpty(cleanSub))
         {
             destBase = Path.Combine(destBase, cleanSub);
         }
 
-        string zipFolderName = SanitizeFileName(Path.GetFileNameWithoutExtension(item.zipFileName));
-        string finalDestDir = Path.Combine(destBase, zipFolderName);
+        if (target.targetMode == 1)
+        {
+            return destBase;
+        }
+
+        string zipFolderName = SanitizeFileName(Path.GetFileNameWithoutExtension(target.zipFileName));
+        return Path.Combine(destBase, zipFolderName);
+    }
+
+    private void FlattenSingleMatchingSubFolder(string targetDir, string expectedFolderName)
+    {
+        if (!Directory.Exists(targetDir) || string.IsNullOrEmpty(expectedFolderName)) return;
+
+        string[] files = Directory.GetFiles(targetDir);
+        string[] subDirs = Directory.GetDirectories(targetDir);
+        if (files.Length != 0 || subDirs.Length != 1) return;
+
+        string onlySubDir = subDirs[0];
+        string childName = Path.GetFileName(onlySubDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        if (!string.Equals(expectedFolderName, childName, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        string tempDir = Path.Combine(targetDir, "__temp_flatten_" + Guid.NewGuid().ToString("N"));
+        Directory.Move(onlySubDir, tempDir);
+        MergeDirectoryContents(tempDir, targetDir);
+        if (Directory.Exists(tempDir))
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private void MergeDirectoryContents(string sourceDir, string destDir)
+    {
+        if (!Directory.Exists(sourceDir)) return;
+        Directory.CreateDirectory(destDir);
+
+        foreach (string subDir in Directory.GetDirectories(sourceDir))
+        {
+            string name = Path.GetFileName(subDir);
+            string destSub = Path.Combine(destDir, name);
+            if (!Directory.Exists(destSub))
+            {
+                Directory.Move(subDir, destSub);
+            }
+            else
+            {
+                MergeDirectoryContents(subDir, destSub);
+                if (Directory.Exists(subDir))
+                {
+                    Directory.Delete(subDir, recursive: true);
+                }
+            }
+        }
+
+        foreach (string file in Directory.GetFiles(sourceDir))
+        {
+            string name = Path.GetFileName(file);
+            string destFile = Path.Combine(destDir, name);
+            if (File.Exists(destFile))
+            {
+                File.Delete(destFile);
+            }
+            File.Move(file, destFile);
+        }
+    }
+
+    private bool ExtractSingleZipItem(ZipQueueItem item)
+    {
+        if (!File.Exists(item.zipFullPath)) return false;
+
+        string finalDestDir = ResolveZipDestination(item);
+        string ownZipFolderName = SanitizeFileName(Path.GetFileNameWithoutExtension(item.zipFileName));
+        string tempRoot = Path.Combine(rootPath, TempExtractPrefix + Guid.NewGuid().ToString("N"));
+        string tempZipDir = Path.Combine(tempRoot, ownZipFolderName);
 
         try
         {
+            Directory.CreateDirectory(tempZipDir);
+            ExtractZipWithJapaneseEncoding(item.zipFullPath, tempZipDir);
+            FlattenDuplicateSubFolder(tempZipDir);
+
+            if (item.targetMode == 2)
+            {
+                string destFolderName = Path.GetFileName(finalDestDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                FlattenSingleMatchingSubFolder(tempZipDir, destFolderName);
+            }
+
             Directory.CreateDirectory(finalDestDir);
-            ExtractZipWithJapaneseEncoding(item.zipFullPath, finalDestDir);
-            FlattenDuplicateSubFolder(finalDestDir);
+            MergeDirectoryContents(tempZipDir, finalDestDir);
 
             if (deleteZipAfterExtract)
             {
@@ -936,6 +1360,17 @@ public class SharedPackageBrowser : EditorWindow
         {
             Debug.LogError($"[SharedPackageBrowser] ZIP展開エラー ({item.zipFileName}): {ex.Message}");
             return false;
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempRoot))
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+            }
+            catch { }
         }
     }
 
@@ -1245,6 +1680,11 @@ public class SharedPackageBrowser : EditorWindow
         }
 
         // 行背景の描画（ドロップ先ハイライト / 選択中 / ホバー）
+        if (isHovered)
+        {
+            nextHoveredTreeFolder = isAllRow ? "__ALL__" : folderRelPath;
+        }
+
         if (isDropTarget)
         {
             EditorGUI.DrawRect(rowRect, new Color(0.25f, 0.65f, 0.95f, 0.45f));
@@ -1369,6 +1809,7 @@ public class SharedPackageBrowser : EditorWindow
         }
 
         RebuildFolderTreeFromDiskAndCatalog(resetExpanded: false);
+        SaveCatalogJson();
         Repaint();
     }
 
@@ -1603,21 +2044,53 @@ public class SharedPackageBrowser : EditorWindow
             float thumbWidth = Mathf.Max(48f, actualCardWidth - 14f);
             float thumbHeight = Mathf.Max(48f, thumbWidth * 0.85f);
             float actualCardHeight = thumbHeight + 82f;
+            float rowHeight = actualCardHeight + spacing;
+            int totalRows = Mathf.CeilToInt((float)filtered.Count / columns);
 
-            for (int i = 0; i < filtered.Count; i += columns)
+            if (Event.current.type == EventType.Layout)
             {
+                int first = Mathf.Max(0, Mathf.FloorToInt(rightScrollPos.y / rowHeight) - 1);
+                int visibleCount = Mathf.CeilToInt(rightScrollViewHeight / rowHeight) + 2;
+                int last = Mathf.Min(totalRows - 1, first + visibleCount);
+                cachedFirstVisibleRow = first;
+                cachedLastVisibleRow = last;
+            }
+
+            int startRow = Mathf.Clamp(cachedFirstVisibleRow, 0, Mathf.Max(0, totalRows - 1));
+            int endRow = Mathf.Clamp(cachedLastVisibleRow, startRow - 1, totalRows - 1);
+
+            if (startRow > 0)
+            {
+                GUILayout.Space(startRow * rowHeight);
+            }
+
+            for (int row = startRow; row <= endRow; row++)
+            {
+                int startIndex = row * columns;
                 EditorGUILayout.BeginHorizontal();
-                for (int c = 0; c < columns && (i + c) < filtered.Count; c++)
+                for (int c = 0; c < columns && (startIndex + c) < filtered.Count; c++)
                 {
                     if (c > 0) GUILayout.Space(spacing);
-                    DrawAssetCard(filtered[i + c], filtered, actualCardWidth, actualCardHeight, thumbWidth, thumbHeight);
+                    DrawAssetCard(filtered[startIndex + c], filtered, actualCardWidth, actualCardHeight, thumbWidth, thumbHeight);
                 }
                 EditorGUILayout.EndHorizontal();
+                GUILayout.Space(spacing);
+            }
+
+            int remainingRows = (totalRows - 1) - endRow;
+            if (remainingRows > 0)
+            {
+                GUILayout.Space(remainingRows * rowHeight);
             }
         }
 
         EditorGUILayout.EndScrollView();
         EditorGUILayout.EndVertical();
+
+        if (Event.current.type == EventType.Repaint && rightAreaRect.height > 20f)
+        {
+            rightScrollViewHeight = Mathf.Max(150f, rightAreaRect.height - 26f);
+        }
 
         // 右一覧の空白スペース右クリックでミニメニュー表示
         Event e = Event.current;
@@ -1635,7 +2108,7 @@ public class SharedPackageBrowser : EditorWindow
 
         var cardBoxStyle = new GUIStyle("box")
         {
-            margin = new RectOffset(0, 0, 3, 3)
+            margin = new RectOffset(0, 0, 0, 0)
         };
 
         GUI.backgroundColor = isSelected ? new Color(0.35f, 0.65f, 1f) : new Color(0.88f, 0.88f, 0.88f);
@@ -1883,8 +2356,17 @@ public class SharedPackageBrowser : EditorWindow
 
     private List<AssetEntry> FilterEntries()
     {
-        string q = searchQuery.ToLowerInvariant();
-        return catalog.entries.Where(e =>
+        if (cachedFilterRevision == catalogRevision &&
+            string.Equals(cachedFilterFolder, selectedFolderFilter, StringComparison.Ordinal) &&
+            string.Equals(cachedFilterQuery, searchQuery, StringComparison.Ordinal) &&
+            cachedFilterCategory == selectedCategoryTab &&
+            cachedFilteredEntries != null)
+        {
+            return cachedFilteredEntries;
+        }
+
+        string q = (searchQuery ?? "").ToLowerInvariant();
+        cachedFilteredEntries = catalog.entries.Where(e =>
         {
             if (!string.IsNullOrEmpty(selectedFolderFilter))
             {
@@ -1907,6 +2389,12 @@ public class SharedPackageBrowser : EditorWindow
 
             return true;
         }).ToList();
+
+        cachedFilterRevision = catalogRevision;
+        cachedFilterFolder = selectedFolderFilter;
+        cachedFilterQuery = searchQuery;
+        cachedFilterCategory = selectedCategoryTab;
+        return cachedFilteredEntries;
     }
 
     public void ImportEntries(List<AssetEntry> targets)
@@ -1934,6 +2422,7 @@ public class SharedPackageBrowser : EditorWindow
 
                 File.Copy(srcFullPath, destRelPath, overwrite: true);
                 importedHistory.Add(entry.relativePath);
+                importedRelPathCache.Add(entry.relativePath.Replace('\\', '/'));
                 needRefresh = true;
             }
         }
@@ -1944,13 +2433,34 @@ public class SharedPackageBrowser : EditorWindow
         }
     }
 
+    private void RefreshImportedCache()
+    {
+        importedRelPathCache.Clear();
+        if (!Directory.Exists(ImportDestRoot)) return;
+
+        try
+        {
+            string fullImportRoot = Path.GetFullPath(ImportDestRoot);
+            foreach (string file in Directory.GetFiles(ImportDestRoot, "*.*", SearchOption.AllDirectories))
+            {
+                if (file.EndsWith(".meta", StringComparison.OrdinalIgnoreCase)) continue;
+                string fullFile = Path.GetFullPath(file);
+                if (fullFile.Length > fullImportRoot.Length)
+                {
+                    string rel = fullFile.Substring(fullImportRoot.Length).TrimStart('\\', '/').Replace('\\', '/');
+                    importedRelPathCache.Add(rel);
+                }
+            }
+        }
+        catch { }
+    }
+
     private bool IsAlreadyImported(AssetEntry entry)
     {
         if (importedHistory.Contains(entry.relativePath)) return true;
         if (entry.extension != ".unitypackage")
         {
-            string destRelPath = Path.Combine(ImportDestRoot, entry.relativePath).Replace('\\', '/');
-            return File.Exists(destRelPath);
+            return importedRelPathCache.Contains(entry.relativePath.Replace('\\', '/'));
         }
         return false;
     }
