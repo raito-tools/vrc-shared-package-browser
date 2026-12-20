@@ -107,6 +107,7 @@ public class SharedPackageBrowser : EditorWindow
     private HashSet<string> expandedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     private HashSet<string> selectedPaths = new HashSet<string>();
+    [SerializeField] private List<string> serializedSelectedPaths = new List<string>();
     private HashSet<string> importedHistory = new HashSet<string>();
     private HashSet<string> importedRelPathCache = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, Texture2D> thumbnailCache = new Dictionary<string, Texture2D>();
@@ -146,13 +147,15 @@ public class SharedPackageBrowser : EditorWindow
         cardWidth = EditorPrefs.GetFloat(PrefKeyCardWidth, 175f);
         sidebarWidth = EditorPrefs.GetFloat(PrefKeySidebarWidth, 240f);
 
+        selectedPaths = new HashSet<string>(serializedSelectedPaths ?? new List<string>());
         EnsureDefaultCategoryFolders();
         RefreshImportedCache();
-        LoadOrBuildCatalog(forceRebuild: false);
+        LoadOrBuildCatalog(forceRebuild: false, preserveValidSelection: true);
     }
 
     private void OnDisable()
     {
+        serializedSelectedPaths = selectedPaths.ToList();
         ClearThumbnailCache();
     }
 
@@ -181,9 +184,19 @@ public class SharedPackageBrowser : EditorWindow
             || normalized.StartsWith(TempExtractPrefix, StringComparison.OrdinalIgnoreCase);
     }
 
-    private void LoadOrBuildCatalog(bool forceRebuild)
+    private void PruneMissingSelections()
     {
-        selectedPaths.Clear();
+        if (selectedPaths.Count == 0) return;
+        var validPaths = new HashSet<string>(catalog.entries.Select(e => e.relativePath));
+        selectedPaths.RemoveWhere(p => !validPaths.Contains(p));
+    }
+
+    private void LoadOrBuildCatalog(bool forceRebuild, bool preserveValidSelection = false)
+    {
+        if (!preserveValidSelection)
+        {
+            selectedPaths.Clear();
+        }
         CancelInlineEdit();
         ClearThumbnailCache();
 
@@ -207,6 +220,7 @@ public class SharedPackageBrowser : EditorWindow
                 string json = File.ReadAllText(catalogPath);
                 catalog = JsonUtility.FromJson<CatalogData>(json) ?? new CatalogData();
                 catalogRevision++;
+                if (preserveValidSelection) PruneMissingSelections();
                 bool hasSavedFolders = catalog.folders != null && catalog.folders.Count > 0;
                 RebuildFolderTreeFromDiskAndCatalog(resetExpanded: true, scanDisk: !hasSavedFolders);
                 if (!hasSavedFolders)
@@ -221,7 +235,7 @@ public class SharedPackageBrowser : EditorWindow
             }
         }
 
-        BuildAndSaveCatalog();
+        BuildAndSaveCatalog(preserveExpandedState: preserveValidSelection);
     }
 
     public void BuildAndSaveCatalog(bool preserveExpandedState = false)
@@ -299,6 +313,7 @@ public class SharedPackageBrowser : EditorWindow
 
         catalog = newCatalog;
         catalogRevision++;
+        PruneMissingSelections();
         RebuildFolderTreeFromDiskAndCatalog(resetExpanded: !preserveExpandedState, scanDisk: true);
         SaveCatalogJson();
     }
@@ -795,8 +810,21 @@ public class SharedPackageBrowser : EditorWindow
             selectedPaths.Clear();
         }
 
+        if (selectedPaths.Count > 0)
+        {
+            var visible = FilterEntries();
+            int visibleSelCount = visible.Count(e => selectedPaths.Contains(e.relativePath));
+            int hiddenSelCount = selectedPaths.Count - visibleSelCount;
+            if (hiddenSelCount > 0)
+            {
+                GUI.contentColor = new Color(1f, 0.85f, 0.45f);
+                EditorGUILayout.LabelField($"※別フォルダ等にも {hiddenSelCount} 件選択中", EditorStyles.miniLabel, GUILayout.Width(175));
+                GUI.contentColor = Color.white;
+            }
+        }
+
         GUILayout.FlexibleSpace();
-        EditorGUILayout.LabelField("ヒント: ドラッグ＆ドロップで移動 / 右クリックでメニュー / F2で名前変更", EditorStyles.miniLabel);
+        EditorGUILayout.LabelField("ヒント: D&D移動 / 右クリックメニュー / Escで選択解除", EditorStyles.miniLabel);
         EditorGUILayout.EndHorizontal();
 
         EditorGUILayout.EndVertical();
@@ -2115,8 +2143,8 @@ public class SharedPackageBrowser : EditorWindow
         Rect cardRect = EditorGUILayout.BeginVertical(cardBoxStyle, GUILayout.Width(width), GUILayout.Height(height));
         GUI.backgroundColor = Color.white;
 
-        EditorGUILayout.BeginHorizontal();
-        bool nextSelected = EditorGUILayout.Toggle(isSelected, GUILayout.Width(16));
+        Rect headerRect = EditorGUILayout.BeginHorizontal();
+        bool nextSelected = EditorGUILayout.Toggle(isSelected, GUILayout.Width(18));
         if (nextSelected != isSelected)
         {
             if (nextSelected) selectedPaths.Add(entry.relativePath);
@@ -2183,11 +2211,15 @@ public class SharedPackageBrowser : EditorWindow
         Event e = Event.current;
         if (cardRect.Contains(e.mousePosition))
         {
-            // 左クリック選択（Ctrl・Shift範囲選択対応）＋ ドラッグ準備
+            // 左クリック選択（Ctrl・Shift範囲選択対応・複数選択維持）＋ ドラッグ準備
             if (e.type == EventType.MouseDown && e.button == 0)
             {
                 GUI.FocusControl(null);
-                if (e.control || e.command)
+                bool clickedHeaderToggleZone = headerRect.Contains(e.mousePosition);
+                bool keepMultiSelection = selectedPaths.Count >= 2 ||
+                    (selectedPaths.Count == 1 && !visibleList.Any(x => selectedPaths.Contains(x.relativePath)));
+
+                if (e.control || e.command || clickedHeaderToggleZone)
                 {
                     if (selectedPaths.Contains(entry.relativePath)) selectedPaths.Remove(entry.relativePath);
                     else selectedPaths.Add(entry.relativePath);
@@ -2203,6 +2235,14 @@ public class SharedPackageBrowser : EditorWindow
                         int max = Mathf.Max(idxA, idxB);
                         for (int k = min; k <= max; k++) selectedPaths.Add(visibleList[k].relativePath);
                     }
+                }
+                else if (keepMultiSelection)
+                {
+                    if (!selectedPaths.Contains(entry.relativePath))
+                    {
+                        selectedPaths.Add(entry.relativePath);
+                    }
+                    lastClickedAssetPath = entry.relativePath;
                 }
                 else
                 {
